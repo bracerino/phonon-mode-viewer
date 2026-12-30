@@ -1,0 +1,31 @@
+[package]
+name = "phonon-mode-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop viewer of phonon modes: click a dispersion, watch the atoms move"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts", "persistence", "x11", "wayland"] }
+egui-phosphor = "0.9"
+glam = "0.29"
+serde = { version = "1", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rfd = "0.15"
+png = "0.17"
+openh264 = "0.6"
+resvg = { version = "0.45", default-features = false, features = ["text"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[features]
+selftest = []      # scripted input + screenshots, for testing
+
+[profile.release]
+opt-level = 3
+strip = true
+codegen-units = 16
+
+[dev-dependencies]
+ron = "0.8.1"

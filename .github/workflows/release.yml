@@ -1,0 +1,43 @@
+# Pushing a version tag (v0.1, v0.2, ...) builds the Windows installer and the portable .exe
+# and attaches them to a GitHub release of that name.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # to create the release
+
+jobs:
+  windows:
+    runs-on: ubuntu-24.04 # cross-compiled, with the same script as on a local computer
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag and Cargo.toml must have the same version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ] && [ "$GITHUB_REF_NAME.0" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+
+      - name: Tests
+        run: cargo test --release --locked
+
+      - name: Windows compiler and NSIS
+        run: |
+          sudo apt-get update
+          bash scripts/get-toolchain.sh
+
+      - name: Installer and portable .exe
+        run: bash scripts/build-windows.sh --locked
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --verify-tag --title "Phonon Mode Viewer $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/*.exe --clobber
