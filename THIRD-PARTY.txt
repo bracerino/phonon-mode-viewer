@@ -1,6 +1,6 @@
 Phonon Mode Viewer contains the following components of other authors.
 
-- Rust libraries (egui/eframe, glow, glam, resvg, rfd, zip, png, serde and their dependencies):
+- Rust libraries (egui/eframe, glow, glam, moyo, nalgebra, resvg, rfd, zip, png, serde and their dependencies):
   MIT, Apache-2.0, BSD, Zlib or MPL-2.0 licences; see Cargo.lock and https://crates.io
 - Phosphor icons: MIT licence, https://phosphoricons.com
 - Inter typeface (reduced character set): SIL Open Font License, below

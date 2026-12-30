@@ -35,7 +35,7 @@ pub fn angular_momentum(d: &Dataset) -> Vec<[f64; 3]> {
 }
 
 /// Sets of degenerate branches at one q-point, in order of frequency.
-fn degenerate_sets(d: &Dataset, iq: usize) -> Vec<Vec<usize>> {
+pub fn degenerate_sets(d: &Dataset, iq: usize) -> Vec<Vec<usize>> {
     let f = &d.freqs[iq * d.nb..][..d.nb];
     let mut idx: Vec<usize> = (0..d.nb).collect();
     idx.sort_by(|a, b| f[*a].total_cmp(&f[*b]));

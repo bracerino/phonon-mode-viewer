@@ -11,6 +11,7 @@ mod physics;
 mod scene;
 #[cfg(feature = "selftest")]
 mod selftest;
+mod symmetry;
 mod theme;
 mod video;
 #[cfg(target_os = "linux")]

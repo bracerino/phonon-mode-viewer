@@ -4,6 +4,7 @@ use crate::data::{self, Dataset, PathAxis};
 use crate::dispersion::{self, Curves, Event, Look, Plot, Unit};
 use crate::elements;
 use crate::octahedra::{self, Limits, Octahedron};
+use crate::symmetry::{self, GammaModes};
 use crate::physics::{self, Mix, Pattern, TrajColor};
 use crate::scene::{Camera, Renderer, Scene, Solid, Traj, Vertex, View};
 use crate::theme::{self, icon, left_label, palette, primary, section, slider, switch, toggle, track, Palette};
@@ -19,7 +20,7 @@ use std::time::Instant;
 
 const EXAMPLE: &[u8] = include_bytes!("../assets/CsCuCl3_P6122_DFT_modes.npz");
 /// Shown beside the name; change the date with the version in Cargo.toml.
-const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " · 2026-12-29");
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " · 2026-12-30");
 const EXAMPLE_TITLE: &str = "CsCuCl₃, chiral P6₁22 (#178) – DFT PBE+U+D3";
 
 /// Remembered between sessions.
@@ -149,6 +150,8 @@ struct Loaded {
     atoms: Vec<Atom>,
     bonds: Vec<[usize; 2]>,
     octa_limits: Limits,
+    /// Symmetry of the Γ modes, calculated when the tab is opened.
+    gamma: Option<Result<GammaModes, String>>,
 }
 
 impl Loaded {
@@ -223,6 +226,11 @@ pub struct App {
     side_by_side: bool,
     help: bool,
     octa_open: bool,
+    /// The Γ modes are shown in place of the dispersion.
+    gamma_tab: bool,
+    gamma_filter: usize,
+    /// Tolerance of the symmetry search, Å.
+    gamma_tolerance: f64,
     save_now: bool, // write the preferences to disk at once
     degen_open: bool,
     video: Option<VideoJob>,
@@ -265,6 +273,9 @@ impl App {
             side_by_side: false,
             help: false,
             octa_open: false,
+            gamma_tab: false,
+            gamma_filter: 0,
+            gamma_tolerance: 1e-3,
             save_now: false,
             degen_open: true,
             video: None,
@@ -382,11 +393,13 @@ impl App {
             atoms: vec![],
             bonds: vec![],
             octa_limits: Limits::default(),
+            gamma: None,
             d,
         });
         if let Some(l) = &mut self.data {
             l.usual_octahedra();
         }
+        self.gamma_filter = 0;
         self.plot.clear();
         self.select(sel.0 as i64, sel.1 as i64);
         self.view_along(None);
@@ -814,6 +827,22 @@ impl App {
 
     /// From right to left.
     fn plot_tools(&mut self, ui: &mut Ui, p: Palette) {
+        let narrow = ui.available_width() < 300.0;
+        if !self.gamma_tab {
+            self.save_menu(ui, p);
+        }
+        egui::ComboBox::from_id_salt("unit").width(70.0).selected_text(self.prefs.unit.label()).show_ui(ui, |ui| {
+            for u in Unit::ALL {
+                ui.selectable_value(&mut self.prefs.unit, u, u.label());
+            }
+        });
+        let text = if narrow { ph::ARROWS_OUT.to_string() } else { format!("{} Reset zoom", ph::ARROWS_OUT) };
+        if !self.gamma_tab && ui.add_enabled(self.plot.zoomed(), egui::Button::new(text)).on_hover_text("Reset zoom. Double-click on the plot does the same").clicked() {
+            self.plot.reset_zoom();
+        }
+    }
+
+    fn save_menu(&mut self, ui: &mut Ui, p: Palette) {
         ui.menu_button(format!("{} Save", ph::DOWNLOAD_SIMPLE), |ui| {
             switch(ui, &mut self.export.mark, "Mark the selected mode");
             if ui.button("Image or vector graphics (PNG, SVG)…").clicked() {
@@ -825,23 +854,30 @@ impl App {
         })
         .response
         .on_hover_text("Save the plot as shown: colours, unit and zoom");
-        egui::ComboBox::from_id_salt("unit").width(70.0).selected_text(self.prefs.unit.label()).show_ui(ui, |ui| {
-            for u in Unit::ALL {
-                ui.selectable_value(&mut self.prefs.unit, u, u.label());
-            }
-        });
-        if ui.add_enabled(self.plot.zoomed(), egui::Button::new(format!("{} Reset zoom", ph::ARROWS_OUT))).on_hover_text("Double-click on the plot does the same").clicked() {
-            self.plot.reset_zoom();
-        }
     }
 
     fn dispersion_panel(&mut self, ui: &mut Ui, p: Palette) {
         let full = !self.side_by_side;
         if full {
             ui.horizontal(|ui| {
-                ui.heading(if ui.available_width() > 460.0 { "Phonon dispersion" } else { "Dispersion" });
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (on, name, tip) in [
+                    (false, "Dispersion", "Phonon dispersion along the path"),
+                    (true, "Γ modes", "Irreducible representations of the modes at Γ, IR and Raman activity"),
+                ] {
+                    if toggle(ui, self.gamma_tab == on, name, p.accent).on_hover_text(tip).clicked() {
+                        self.gamma_tab = on;
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.plot_tools(ui, p));
             });
+        }
+        if full && self.gamma_tab {
+            self.gamma_panel(ui, p);
+            self.info(ui, p);
+            return;
+        }
+        if full {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.label(RichText::new("Colour").color(p.muted));
@@ -881,6 +917,82 @@ impl App {
         }
         if full {
             self.info(ui, p);
+        }
+    }
+
+    /// Table of the modes at Γ with their symmetry. A click selects a mode.
+    fn gamma_panel(&mut self, ui: &mut Ui, p: Palette) {
+        let height = (ui.available_height() - 104.0).max(120.0);
+        let unit = self.prefs.unit;
+        let Some(l) = &mut self.data else { return };
+        let mut go = None;
+        ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+            ui.set_min_height(height);
+            let at_gamma = symmetry::is_gamma(&l.d, l.sel.0);
+            let Some(iq) = at_gamma.then_some(l.sel.0).or(symmetry::gamma(&l.d)) else {
+                ui.label(RichText::new("This file has no Γ point (q = 0), so there is nothing to show here.").color(p.muted));
+                return;
+            };
+            // Γ can occur several times on the path; near it the LO modes depend on the direction
+            if at_gamma && matches!(&l.gamma, Some(Ok(g)) if g.iq != iq) {
+                l.gamma = None;
+            }
+            let tolerance = &mut self.gamma_tolerance;
+            let found = l.gamma.get_or_insert_with(|| symmetry::analyse(&l.d, iq, *tolerance));
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                if let Ok(g) = &found {
+                    let mut job = egui::text::LayoutJob::default();
+                    let mut index = false; // P 6_1 2 2: the 1 is an index
+                    for c in g.space_group.chars().filter(|c| *c != ' ') {
+                        if c != '_' {
+                            let size = if index { 10.5 } else { 15.0 };
+                            job.append(&c.to_string(), 0.0, egui::TextFormat { font_id: FontId::new(size, theme::bold()), ..format(size, p.fg) });
+                        }
+                        index = c == '_';
+                    }
+                    job.append(&format!(" (No. {})", g.number), 0.0, format(14.0, p.fg));
+                    ui.label(job);
+                    ui.label(RichText::new(format!("point group {}", g.point_group)).color(p.muted));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let drag = egui::DragValue::new(tolerance).range(1e-5..=0.3).speed(2e-4).max_decimals(5).suffix(" Å").update_while_editing(false);
+                    changed = ui.add(drag).on_hover_text("Tolerance of the atomic positions in the search for the symmetry.\nIncrease it if the space group found is too low").changed();
+                    if ui.available_width() > 70.0 {
+                        ui.label(RichText::new("tolerance").color(p.muted));
+                    }
+                });
+            });
+            match found {
+                Err(e) => {
+                    ui.label(RichText::new(e.as_str()).color(p.muted));
+                }
+                Ok(g) => {
+                    let sum = |ui: &mut Ui, name: &str, n: &[usize], tip: &str| {
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&format!("{name} = "), 0.0, format(13.5, p.muted));
+                        let mut first = true;
+                        for (i, k) in g.irreps.iter().zip(n).filter(|x| *x.1 > 0) {
+                            let k = if *k > 1 { k.to_string() } else { String::new() };
+                            job.append(&format!("{}{k}", if first { "" } else { " + " }), 0.0, format(13.5, p.fg));
+                            irrep_name(&mut job, &i.name, 13.5, p.fg);
+                            first = false;
+                        }
+                        job.wrap.max_width = ui.available_width();
+                        ui.label(job).on_hover_text(tip);
+                    };
+                    let optical: Vec<usize> = g.total.iter().zip(&g.acoustic).map(|(a, b)| a.saturating_sub(*b)).collect();
+                    sum(ui, "Γ optical", &optical, "Expected from the atomic positions");
+                    sum(ui, "Γ acoustic", &g.acoustic, "The three translations of the crystal");
+                    go = self::gamma_table(ui, p, g, &mut self.gamma_filter, unit, at_gamma.then_some(l.sel.1)).map(|b| (g.iq, b));
+                }
+            }
+            if changed {
+                l.gamma = None;
+            }
+        });
+        if let Some((iq, ib)) = go {
+            self.select(iq as i64, ib as i64);
         }
     }
 
@@ -1103,9 +1215,21 @@ impl App {
         });
     }
 
+    /// Hidden while playing, because the moving slider distracts; shown under the mouse and when paused.
     fn play_bar(&mut self, ui: &mut Ui, r: Rect, p: Palette) {
-        ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, p.border));
+        let near = |at: Option<egui::Pos2>| at.is_some_and(|at| r.contains(at));
+        let (over, held) = ui.input(|i| (near(i.pointer.hover_pos()) && !i.pointer.any_down(), i.pointer.any_down() && near(i.pointer.press_origin())));
+        let shown = ui.ctx().animate_bool_with_time(Id::new("play bar"), over || held || !self.playing, 0.15);
+        if shown < 1.0 {
+            let hint = Rect::from_center_size(r.center(), vec2(44.0, 4.0));
+            ui.painter().rect_filled(hint, 2.0, p.border.gamma_multiply(1.0 - shown));
+        }
+        if shown == 0.0 {
+            return;
+        }
+        ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, p.border.gamma_multiply(shown)));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 4.0))), |ui| {
+            ui.set_opacity(shown);
             ui.horizontal_centered(|ui| {
                 let glyph = if self.playing { ph::PAUSE } else { ph::PLAY };
                 if icon(ui, true, glyph, "Play / pause (space)").clicked() {
@@ -1639,6 +1763,16 @@ impl App {
             "xyz" => self.save_xyz(w[1].as_ref()),
             "video" => self.start_video(w[1].clone().into(), 1.0),
             "octahedra" => self.set.octahedra = true,
+            "gamma" => self.gamma_tab = true,
+            "irreps" => {
+                let l = self.data.as_ref().unwrap();
+                let g = symmetry::analyse(&l.d, symmetry::gamma(&l.d).unwrap(), 1e-3).unwrap();
+                println!("group {} {} {}", g.number, g.space_group, g.point_group);
+                for s in &g.sets {
+                    let n: Vec<String> = s.irreps.iter().map(|(i, k)| format!("{k}{}", g.irreps[*i].name)).collect();
+                    println!("set {:.5} {} {} {} {}", s.freq, s.branches.len(), if n.is_empty() { "?".into() } else { n.join("+") }, s.acoustic, s.folded);
+                }
+            }
             "state" => {
                 let l = self.data.as_ref();
                 println!("{}: reps {:?} atoms {} sel {:?} zoomed {} cam {:?} set.bonds {} n bonds {} playing {} mix {:?}", w[1], l.map(|l| l.reps), l.map_or(0, |l| l.atoms.len()), l.map(|l| l.sel), self.plot.zoomed(), self.cam, self.set.bonds, l.map_or(0, |l| l.bonds.len()), self.playing, l.map(|l| (l.mixing, l.mix)));
@@ -1833,6 +1967,119 @@ fn readable(c: Color32, dark: bool) -> Color32 {
 fn vector(v: [f64; 3]) -> String {
     let f = |x: f64| if x.abs() < 0.0005 { "0.000".into() } else { minus(format!("{x:+.3}")) };
     format!("({}, {}, {})", f(v[0]), f(v[1]), f(v[2]))
+}
+
+fn format(size: f32, color: Color32) -> egui::TextFormat {
+    egui::TextFormat { font_id: FontId::proportional(size), color, valign: Align::BOTTOM, ..Default::default() }
+}
+
+/// Mulliken symbol with its index in small letters.
+fn irrep_name(job: &mut egui::text::LayoutJob, name: &str, size: f32, color: Color32) {
+    let (letter, index) = name.split_at(1);
+    job.append(letter, 0.0, format(size, color));
+    let prime = index.trim_start_matches(|c: char| c.is_alphanumeric());
+    job.append(&index[..index.len() - prime.len()], 0.0, format(size * 0.72, color));
+    job.append(prime, 0.0, format(size, color));
+}
+
+/// Returns the branch that was clicked.
+fn gamma_table(ui: &mut Ui, p: Palette, g: &GammaModes, filter: &mut usize, unit: Unit, selected: Option<usize>) -> Option<usize> {
+    let kind = |s: &symmetry::ModeSet, f: usize| {
+        let any = |t: &dyn Fn(&symmetry::Irrep) -> bool| !s.acoustic && s.irreps.iter().any(|(i, _)| t(&g.irreps[*i]));
+        match f {
+            0 => true,
+            1 => any(&|i| !i.ir.is_empty()),
+            2 => any(&|i| !i.raman.is_empty()),
+            3 => any(&|i| i.hyper_raman),
+            _ => any(&|i| i.ir.is_empty() && i.raman.is_empty()),
+        }
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (k, (name, tip)) in [
+            ("All", "All modes at Γ"),
+            ("IR", "Infrared active"),
+            ("Raman", "Raman active"),
+            ("Hyper-Raman", "Hyper-Raman active"),
+            ("Neither", "Neither infrared nor Raman active (silent in both)"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = g.sets.iter().filter(|s| kind(s, k)).count();
+            if toggle(ui, *filter == k, format!("{name} {n}"), p.accent).on_hover_text(tip).clicked() {
+                *filter = k;
+            }
+        }
+    });
+    let width = ui.available_width();
+    let x = [0.02, 0.24, 0.42, 0.58, 0.70].map(|f| f * width);
+    let (head, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+    for (x, t) in x.iter().zip([unit.label(), "Branch", "Irrep", "IR", "Raman"]) {
+        ui.painter().text(head.left_center() + vec2(*x, 0.0), Align2::LEFT_CENTER, t, FontId::proportional(12.5), p.muted);
+    }
+    let sets: Vec<&symmetry::ModeSet> = g.sets.iter().filter(|s| kind(s, *filter)).collect();
+    let mut go = None;
+    if sets.is_empty() {
+        ui.label(RichText::new("No such modes").color(p.muted));
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 27.0, sets.len(), |ui, rows| {
+        for s in &sets[rows] {
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::click());
+            let on = selected.is_some_and(|b| s.branches.contains(&b));
+            if on || resp.hovered() {
+                ui.painter().rect_filled(r.shrink2(vec2(0.0, 1.0)), 6.0, crate::colors::lerp(p.card, p.accent, if on { 0.28 } else { 0.10 }));
+            }
+            let text = |k: usize, t: &str, c: Color32| {
+                ui.painter().text(r.left_center() + vec2(x[k], 0.0), Align2::LEFT_CENTER, t, FontId::proportional(13.5), c);
+            };
+            text(0, &minus(format!("{:.2}", s.freq * unit.factor())), if s.freq * 33.35641 < -0.5 { crate::PINK } else { p.fg });
+            let b = &s.branches;
+            let run = b.len() > 1 && b[b.len() - 1] - b[0] == b.len() - 1;
+            text(1, &if run { format!("{}–{}", b[0] + 1, b[b.len() - 1] + 1) } else { b.iter().map(|b| (b + 1).to_string()).collect::<Vec<_>>().join(", ") }, p.muted);
+            let mut job = egui::text::LayoutJob::default();
+            for (i, (k, n)) in s.irreps.iter().enumerate() {
+                let n = if *n > 1 { n.to_string() } else { String::new() };
+                job.append(&format!("{}{n}", if i > 0 { " + " } else { "" }), 0.0, format(14.5, p.fg));
+                irrep_name(&mut job, &g.irreps[*k].name, 14.5, p.fg);
+            }
+            if s.irreps.is_empty() {
+                job.append(if s.folded { "folded" } else { "?" }, 0.0, format(13.5, p.muted));
+            }
+            let galley = ui.fonts(|f| f.layout_job(job));
+            ui.painter().galley(pos2(r.left() + x[2], r.center().y - galley.size().y / 2.0), galley, p.fg);
+            let parts = |f: &dyn Fn(&symmetry::Irrep) -> &Vec<&'static str>| {
+                let mut out: Vec<&str> = vec![];
+                for (i, _) in &s.irreps {
+                    f(&g.irreps[*i]).iter().for_each(|t| if !out.contains(t) { out.push(t) });
+                }
+                out.join(" ")
+            };
+            if s.acoustic {
+                text(3, "acoustic", p.muted);
+            } else if !s.irreps.is_empty() {
+                let (ir, raman) = (parts(&|i| &i.ir), parts(&|i| &i.raman));
+                if ir.is_empty() && raman.is_empty() {
+                    text(3, if s.irreps.iter().all(|(i, _)| g.irreps[*i].silent()) { "silent" } else { "only hyper-Raman" }, p.muted);
+                } else {
+                    text(3, if ir.is_empty() { "–" } else { &ir }, p.fg);
+                    text(4, if raman.is_empty() { "–" } else { &raman }, p.fg);
+                }
+            }
+            let tip = if s.folded {
+                "The cell in the file is a multiple of the primitive cell.\nThis mode belongs to another q-point of the primitive cell"
+            } else if s.irreps.is_empty() {
+                "These modes do not transform like whole irreps.\nTry another tolerance. With LO-TO splitting, modes near Γ follow the direction of q, not the full symmetry"
+            } else {
+                "IR: directions of light polarization that excite the mode.\nRaman: components of the Raman tensor that may be non-zero.\nx, y, z are the Cartesian axes of the file. Click: show the mode"
+            };
+            if resp.on_hover_text_at_pointer(tip).clicked() {
+                go = Some(b[0]);
+            }
+        }
+    });
+    go
 }
 
 fn minus(s: String) -> String {
