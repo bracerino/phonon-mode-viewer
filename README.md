@@ -1,5 +1,7 @@
 # Phonon Mode Viewer
 
+**[⬇ Download for Windows 10 / 11](https://github.com/bracerino/phonon-mode-viewer/releases/latest)** (choose the file ending in `-setup.exe`) · [Linux](#install)
+
 Click a phonon dispersion and watch the atoms move. A fast desktop program for Windows and Linux, written in Rust.
 
 > **Suitable for phonons with angular momentum (chiral / circularly polarized phonons):** see which modes carry
@@ -25,7 +27,7 @@ Click a phonon dispersion and watch the atoms move. A fast desktop program for W
 
 ## Install
 
-**Windows 10 / 11:** download the installer or the portable `.exe` from [Releases](../../releases).
+**Windows 10 / 11:** download the installer or the portable `.exe` from [Releases](https://github.com/bracerino/phonon-mode-viewer/releases/latest).
 The files are not signed; if SmartScreen warns, choose *More info → Run anyway*.
 The installer looks on GitHub for a newer version first and offers to install that one.
 To uninstall: *Windows Settings → Apps → Installed apps → Phonon Mode Viewer*.
@@ -51,21 +53,6 @@ Use *Open file* or drop the file on the window.
 | Structure | drag: rotate · right-drag: move · wheel: zoom · double-click: fit |
 | Keys | ← → q-point · ↑ ↓ branch · 1 2 3 0 view direction · Space play / pause · F side by side |
 
-<details>
-<summary>For developers: Windows build, WSL, tests</summary>
-
-    cargo test --release
-    scripts/get-toolchain.sh     # once: Windows cross-compiler and NSIS
-    scripts/build-windows.sh     # installer and portable .exe in dist/
-
-New release: set the version in `Cargo.toml` and the date in `src/app.rs` (`VERSION`), commit, then push a tag such as `v0.2`.
-GitHub builds the Windows files and attaches them to the release.
-
-In WSL the Linux program opens the Windows build from `dist/` if there is one, because it runs more smoothly;
-rebuild both after a change. `PMV_LINUX=1` in front of the command keeps the Linux window.
-
-</details>
-
 ## Acknowledgements
 
 This program was inspired by two web viewers, with thanks to their authors:
@@ -76,7 +63,3 @@ This program was inspired by two web viewers, with thanks to their authors:
   ([source](https://github.com/TMM-Group/Phonon-Studio))
 
 Phonon Mode Viewer is an independent program and contains no code from them.
-
-## License
-
-[MIT](LICENSE). Third-party components: [THIRD-PARTY.txt](THIRD-PARTY.txt).
