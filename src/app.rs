@@ -20,7 +20,7 @@ use std::time::Instant;
 
 const EXAMPLE: &[u8] = include_bytes!("../assets/CsCuCl3_P6122_DFT_modes.npz");
 /// Shown beside the name; change the date with the version in Cargo.toml.
-const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " · 2026-12-30");
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " · 2026-12-31");
 const EXAMPLE_TITLE: &str = "CsCuCl₃, chiral P6₁22 (#178) – DFT PBE+U+D3";
 
 /// Remembered between sessions.
@@ -231,6 +231,7 @@ pub struct App {
     gamma_filter: usize,
     /// Tolerance of the symmetry search, Å.
     gamma_tolerance: f64,
+    pacer: crate::Pacer,
     save_now: bool, // write the preferences to disk at once
     degen_open: bool,
     video: Option<VideoJob>,
@@ -273,6 +274,7 @@ impl App {
             side_by_side: false,
             help: false,
             octa_open: false,
+            pacer: Default::default(),
             gamma_tab: false,
             gamma_filter: 0,
             gamma_tolerance: 1e-3,
@@ -1803,6 +1805,17 @@ mod tests {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let sleep = if self.video.is_none() { self.pacer.frame() } else { None };
+        if let Some(until) = sleep {
+            // drawn last, just before the picture is shown
+            let wait = eframe::egui_glow::CallbackFn::new(move |_, painter| {
+                use eframe::glow::HasContext;
+                unsafe { painter.gl().flush() };
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            });
+            let top = egui::LayerId::new(egui::Order::Debug, Id::new("pacer"));
+            ctx.layer_painter(top).add(egui::PaintCallback { rect: ctx.screen_rect(), callback: std::sync::Arc::new(wait) });
+        }
         if self.textures[0] == self.textures[1] {
             self.textures = self.renderer.textures().map(|t| frame.register_native_glow_texture(t));
         }
@@ -1825,7 +1838,10 @@ impl eframe::App for App {
             ctx.request_repaint();
         } else if self.playing && self.data.is_some() {
             self.phase = (self.phase + dt as f64 * self.set.speed as f64 * OMEGA).rem_euclid(std::f64::consts::TAU);
-            ctx.request_repaint();
+            // nobody sees a minimized window; restoring it starts the drawing again
+            if ctx.input(|i| i.viewport().minimized) != Some(true) {
+                ctx.request_repaint();
+            }
         }
         if self.cam.follow(&self.goal, dt) {
             ctx.request_repaint();

@@ -41,6 +41,48 @@ fn message(text: &str) {
     rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Phonon Mode Viewer").set_description(text).show();
 }
 
+/// Saves processor time while the picture moves. Windows graphics drivers may wait for the screen
+/// (vsync) by keeping a processor core fully busy, so most of that wait is slept through here:
+/// after the drawing was handed to the graphics card, which works in the meantime.
+#[derive(Default)]
+pub struct Pacer {
+    last: Option<std::time::Instant>,
+    /// Durations of the first frames, without sleeping: their median is the period of the screen.
+    trial: Vec<f32>,
+    period: f32,
+    late: u32,
+}
+
+impl Pacer {
+    /// Called at the start of every frame, which is just after a refresh of the screen.
+    /// Returns until when to sleep after drawing.
+    pub fn frame(&mut self) -> Option<std::time::Instant> {
+        let now = std::time::Instant::now();
+        let dt = self.last.replace(now).map_or(1.0, |t| (now - t).as_secs_f32());
+        if !cfg!(windows) || dt > 0.1 {
+            return None; // the first frame after a rest
+        }
+        if self.period == 0.0 {
+            self.trial.push(dt);
+            if self.trial.len() == 30 {
+                self.trial.sort_by(f32::total_cmp);
+                self.period = self.trial[15];
+                self.trial.clear();
+            }
+            return None;
+        }
+        // often late: another screen, or a structure that takes longer to draw
+        self.late = if dt > 1.3 * self.period { self.late + 10 } else { self.late.saturating_sub(1) };
+        if self.late > 60 {
+            (self.period, self.late) = (0.0, 0);
+            return None;
+        }
+        // the exact timing of the last milliseconds is left to the driver
+        let sleep = self.period.min(0.035) - 0.004;
+        (sleep > 0.0).then(|| now + std::time::Duration::from_secs_f32(sleep))
+    }
+}
+
 fn main() {
     if cfg!(all(windows, not(feature = "selftest"))) {
         report_panics();
