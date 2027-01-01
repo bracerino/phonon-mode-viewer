@@ -20,7 +20,7 @@ use std::time::Instant;
 
 const EXAMPLE: &[u8] = include_bytes!("../assets/CsCuCl3_P6122_DFT_modes.npz");
 /// Shown beside the name; change the date with the version in Cargo.toml.
-const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " · 2026-12-31");
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " · 2027-01-01");
 const EXAMPLE_TITLE: &str = "CsCuCl₃, chiral P6₁22 (#178) – DFT PBE+U+D3";
 
 /// Remembered between sessions.
@@ -1800,6 +1800,18 @@ impl App {
             "video" => self.start_video(w[1].clone().into(), 1.0),
             "octahedra" => self.set.octahedra = true,
             "gamma" => self.gamma_tab = true,
+            "joins" => {
+                let Some(l) = &self.data else { return };
+                let (d, mut a) = (&l.d, 0);
+                for (k, n) in d.seg_n[..d.seg_n.len() - 1].iter().enumerate() {
+                    a += n;
+                    let (f, g) = (&d.freqs[(a - 1) * d.nb..][..d.nb], &d.freqs[a * d.nb..][..d.nb]);
+                    let diff = |b: &usize| (f[*b] - g[*b]).abs();
+                    let b = (0..d.nb).max_by(|x, y| diff(x).total_cmp(&diff(y))).unwrap();
+                    let n = (0..d.nb).filter(|b| diff(b) > 1e-3).count();
+                    println!("join {} | {}: {n} differ, largest {:.1} -> {:.1} (branch {})", d.labels[k][1], d.labels[k + 1][0], f[b] * 33.35641, g[b] * 33.35641, b + 1);
+                }
+            }
             "irreps" => {
                 let l = self.data.as_ref().unwrap();
                 let t = Instant::now();

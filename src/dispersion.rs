@@ -1,7 +1,7 @@
 //! The dispersion plot: smooth anti-aliased branches, click = nearest mode, drag = zoom box,
 //! wheel = zoom. Also written as SVG / PNG.
 use crate::colors::ColorMode;
-use crate::data::{Dataset, PathAxis};
+use crate::data::{Dataset, PathAxis, JOIN_TOL};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind};
 use std::fmt::Write;
 
@@ -42,6 +42,15 @@ pub struct Curves<'a> {
     pub ax: &'a PathAxis,
     pub jav: &'a [[f64; 3]],
     pub slopes: &'a [f64],
+}
+
+impl Curves<'_> {
+    /// Does branch `b` jump between the q-points `i - 1` and `i`, the same point of the path listed
+    /// twice? (LO-TO splitting at Γ.) No line is drawn there.
+    fn jumps(&self, i: usize, b: usize) -> bool {
+        let f = |i: usize| self.d.freqs[i * self.d.nb + b];
+        self.ax.x[i] - self.ax.x[i - 1] < 1e-9 && (f(i) - f(i - 1)).abs() > JOIN_TOL
+    }
 }
 
 /// Draws the mesh of the curves into an image of the given size (points); redrawn only when it changes.
@@ -367,6 +376,9 @@ impl Plot {
                 if c.ax.piece_start[i + 1] || c.ax.x[i + 1] < v.x[0] || c.ax.x[i] > v.x[1] {
                     continue;
                 }
+                if c.jumps(i + 1, b) {
+                    continue;
+                }
                 let (m, m2) = (i * nb + b, (i + 1) * nb + b);
                 let k = if legend {
                     let f = |m: usize| look.color.position(0.0, c.jav[m]);
@@ -467,7 +479,7 @@ fn pick(c: &Curves, map: &Map, p: Pos2) -> Option<(usize, usize)> {
         if c.ax.piece_start[i + 1] || xb < p.x - R || xa > p.x + R {
             continue;
         }
-        for b in 0..nb {
+        for b in (0..nb).filter(|b| !c.jumps(i + 1, *b)) {
             let a = pos2(xa, map.y(c.d.freqs[i * nb + b]));
             let e = pos2(xb, map.y(c.d.freqs[(i + 1) * nb + b])) - a;
             let t = ((p - a).dot(e) / e.length_sq().max(1e-6)).clamp(0.0, 1.0);
@@ -521,7 +533,7 @@ fn branch_curve(c: &Curves, b: usize, map: &Map, color: impl Fn([f64; 3]) -> Col
         let px = map.x(x1) - map.x(x0);
         if px < 0.02 || x1 < map.v.x[0] || x0 > map.v.x[1] {
             // the shared q-point of two segments is listed twice; or outside the zoomed region
-            if px >= 0.02 {
+            if px >= 0.02 || c.jumps(i, b) {
                 f(&pts);
                 pts.clear();
                 pts.push((pos2(map.x(x1), map.y(c.d.freqs[m])), color(c.jav[m])));
@@ -584,5 +596,34 @@ fn polyline(m: &mut Mesh, pts: &[(Pos2, Color32)], width: f32, feather: f32) {
                 m.add_triangle(k - 3 + s, k + s, k + 1 + s);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two segments that meet at Γ; branch 1 jumps there, branch 0 does not.
+    #[test]
+    fn no_line_where_a_branch_jumps() {
+        let mut d = crate::data::parse_npz(include_bytes!("../assets/CsCuCl3_P6122_DFT_modes.npz")).unwrap();
+        (d.nq, d.nb) = (6, 2);
+        d.freqs = vec![1.0, 2.0, 1.1, 2.1, 1.2, 2.2, 1.2, 4.0, 1.1, 4.1, 1.0, 4.2];
+        let x = vec![0.0, 0.5, 1.0, 1.0, 1.5, 2.0];
+        let ax = PathAxis { x, ticks: vec![], piece_start: vec![true, false, false, false, false, false], xmax: 2.0 };
+        let c = Curves { d: &d, ax: &ax, jav: &[[0.0; 3]; 12], slopes: &[0.0; 12] };
+        let map = Map { r: Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 100.0)), v: Range { x: [0.0, 2.0], y: [0.0, 5.0] } };
+        for (b, pieces) in [(0, 1), (1, 2)] {
+            let mut n = 0;
+            branch_curve(&c, b, &map, |_| Color32::WHITE, |pts| {
+                n += (pts.len() > 1) as usize;
+                assert!(pts.windows(2).all(|p| p[1].0.x > p[0].0.x + 0.1), "vertical line");
+            });
+            assert_eq!(n, pieces, "branch {b}");
+        }
+        // the middle of the jump cannot be picked, its ends can
+        assert!(pick(&c, &map, pos2(100.0, map.y(3.1))).is_none());
+        assert!(matches!(pick(&c, &map, pos2(100.0, map.y(4.0))), Some((3, 1))));
+        assert!(matches!(pick(&c, &map, pos2(100.0, map.y(2.2))), Some((2, 1))));
     }
 }

@@ -70,10 +70,8 @@ impl Dataset {
     }
 
     /// phonopy restarts the band numbering at every path segment. Re-number the branches of each
-    /// connected segment to continue the previous one: match by frequency at the shared q-point and
-    /// by eigenvector overlap inside degenerate sets.
+    /// connected segment to continue the previous one.
     fn connect_segments(&mut self) {
-        const TOL: f64 = 1e-3;
         let (nb, row) = (self.nb, self.nat * 6);
         let mut start = 0;
         for s in 0..self.seg_n.len() - 1 {
@@ -84,33 +82,18 @@ impl Dataset {
             if !same_q || self.labels[s][1] != self.labels[s + 1][0] {
                 continue;
             }
-            let mut used = vec![false; nb];
-            let mut perm = vec![0; nb];
-            for i in 0..nb {
-                let (mut best, mut best_key) = (usize::MAX, f64::INFINITY);
-                for j in 0..nb {
-                    if used[j] {
-                        continue;
-                    }
-                    let df = (self.freqs[a * nb + i] - self.freqs[b * nb + j]).abs();
-                    if df > TOL && 9.0 + df > best_key {
-                        continue;
-                    }
-                    let ea = &self.eig[(a * nb + i) * row..][..row];
-                    let eb = &self.eig[(b * nb + j) * row..][..row];
-                    let (mut re, mut im) = (0f64, 0f64);
-                    for (x, y) in ea.chunks_exact(2).zip(eb.chunks_exact(2)) {
-                        re += (x[0] * y[0] + x[1] * y[1]) as f64;
-                        im += (x[0] * y[1] - x[1] * y[0]) as f64;
-                    }
-                    let key = if df > TOL { 10.0 + df } else { 0.0 } + 1.0 - (re * re + im * im);
-                    if best == usize::MAX || key < best_key {
-                        (best, best_key) = (j, key);
-                    }
+            // |<e_a|e_b>|²
+            let overlap = |i: usize, j: usize| {
+                let ea = &self.eig[(a * nb + i) * row..][..row];
+                let eb = &self.eig[(b * nb + j) * row..][..row];
+                let (mut re, mut im) = (0f64, 0f64);
+                for (x, y) in ea.chunks_exact(2).zip(eb.chunks_exact(2)) {
+                    re += (x[0] * y[0] + x[1] * y[1]) as f64;
+                    im += (x[0] * y[1] - x[1] * y[0]) as f64;
                 }
-                used[best] = true;
-                perm[i] = best;
-            }
+                re * re + im * im
+            };
+            let perm = match_branches(&self.freqs[a * nb..][..nb], &self.freqs[b * nb..][..nb], overlap);
             if perm.iter().enumerate().all(|(i, j)| i == *j) {
                 continue;
             }
@@ -144,6 +127,102 @@ impl Dataset {
         }
         out
     }
+}
+
+/// Two segments of the path join at a shared q-point: larger differences in frequency (THz) are a
+/// real jump of the branch (LO-TO splitting: at Γ the frequencies depend on the direction of q).
+pub const JOIN_TOL: f64 = 1e-3;
+
+fn by_frequency(f: &[f64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..f.len()).collect();
+    order.sort_by(|a, b| f[*a].total_cmp(&f[*b]));
+    order
+}
+
+/// The mode of the next segment (frequencies `fb`) that continues each mode of the previous one
+/// (`fa`) at their shared q-point; always one-to-one. `overlap(i, j)` = |<e_a|e_b>|².
+fn match_branches(fa: &[f64], fb: &[f64], overlap: impl Fn(usize, usize) -> f64) -> Vec<usize> {
+    let (oa, ob) = (by_frequency(fa), by_frequency(fb));
+    if oa.iter().zip(&ob).all(|(i, j)| (fa[*i] - fb[*j]).abs() <= JOIN_TOL) {
+        match_equal(fa, fb, overlap)
+    } else {
+        match_split(fa, fb, &oa, &ob, overlap)
+    }
+}
+
+/// The same frequencies on both sides: the nearest one, inside degenerate sets the largest overlap.
+fn match_equal(fa: &[f64], fb: &[f64], overlap: impl Fn(usize, usize) -> f64) -> Vec<usize> {
+    let mut used = vec![false; fb.len()];
+    let mut perm = vec![0; fa.len()];
+    for i in 0..fa.len() {
+        let (mut best, mut best_key) = (usize::MAX, f64::INFINITY);
+        for j in (0..fb.len()).filter(|j| !used[*j]) {
+            let df = (fa[i] - fb[j]).abs();
+            if df > JOIN_TOL && 9.0 + df > best_key {
+                continue;
+            }
+            let key = if df > JOIN_TOL { 10.0 + df } else { 0.0 } + 1.0 - overlap(i, j);
+            if best == usize::MAX || key < best_key {
+                (best, best_key) = (j, key);
+            }
+        }
+        used[best] = true;
+        perm[i] = best;
+    }
+    perm
+}
+
+/// LO-TO splitting. An LO mode is a mixture of several TO modes, so the largest overlap alone gives
+/// false pairs. Modes linked by any overlap form groups (in practice: of the same symmetry); inside
+/// a group they are paired in the order of frequency.
+fn match_split(fa: &[f64], fb: &[f64], oa: &[usize], ob: &[usize], overlap: impl Fn(usize, usize) -> f64) -> Vec<usize> {
+    const LINKED: f64 = 1e-4;
+    let nb = fa.len();
+    let o: Vec<f64> = (0..nb * nb).map(|k| overlap(k / nb, k % nb)).collect();
+    // connected components; the modes of the next segment are the nodes nb..2 nb
+    let mut group = vec![usize::MAX; 2 * nb];
+    let mut groups = 0;
+    for first in 0..2 * nb {
+        if group[first] != usize::MAX {
+            continue;
+        }
+        group[first] = groups;
+        let mut todo = vec![first];
+        while let Some(k) = todo.pop() {
+            for m in 0..nb {
+                let (ij, next) = if k < nb { (k * nb + m, nb + m) } else { (m * nb + k - nb, m) };
+                if o[ij] > LINKED && group[next] == usize::MAX {
+                    group[next] = groups;
+                    todo.push(next);
+                }
+            }
+        }
+        groups += 1;
+    }
+    let mut perm = vec![usize::MAX; nb];
+    let (mut rest_a, mut rest_b) = (vec![], vec![]);
+    for g in 0..groups {
+        let a: Vec<usize> = oa.iter().copied().filter(|i| group[*i] == g).collect();
+        let mut b: Vec<usize> = ob.iter().copied().filter(|j| group[nb + j] == g).collect();
+        if a.len() == b.len() {
+            a.iter().zip(&b).for_each(|(i, j)| perm[*i] = *j);
+            continue;
+        }
+        // should not happen with complete eigenvectors. Keep what is continuous ...
+        for i in a {
+            let same = (0..b.len()).filter(|k| (fa[i] - fb[b[*k]]).abs() <= JOIN_TOL);
+            match same.max_by(|x, y| o[i * nb + b[*x]].total_cmp(&o[i * nb + b[*y]])) {
+                Some(k) => perm[i] = b.remove(k),
+                None => rest_a.push(i),
+            }
+        }
+        rest_b.extend(b);
+    }
+    // ... and pair what is left of all such groups in the order of frequency
+    rest_a.sort_by(|x, y| fa[*x].total_cmp(&fa[*y]));
+    rest_b.sort_by(|x, y| fb[*x].total_cmp(&fb[*y]));
+    rest_a.iter().zip(&rest_b).for_each(|(i, j)| perm[*i] = *j);
+    perm
 }
 
 /// x of every q-point; disconnected pieces of the path are separated by a gap.
@@ -441,11 +520,76 @@ pub fn parse_yaml(text: &str, progress: impl Fn(f32)) -> Result<Dataset, String>
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A chain of six one-dimensional modes: TO modes 1, 3, 5 and, seen from the other direction, LO
+    /// modes that mix them; two modes of another symmetry and one that does not change.
+    fn split() -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>>) {
+        let fa = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let fb = vec![1.5, 2.0, 3.8, 4.0, 5.9, 6.0];
+        let mut o = vec![vec![0.0; 6]; 6];
+        for (i, row) in [(0, [0.2, 0.1, 0.7]), (2, [0.7, 0.2, 0.1]), (4, [0.1, 0.7, 0.2])] {
+            for (j, v) in [0, 2, 4].into_iter().zip(row) {
+                o[i][j] = v;
+            }
+        }
+        (1..6).step_by(2).for_each(|k| o[k][k] = 1.0);
+        (fa, fb, o)
+    }
+
+    #[test]
+    fn split_branches_are_paired_in_order_within_their_symmetry() {
+        let (fa, fb, o) = split();
+        assert_eq!(match_branches(&fa, &fb, |i, j| o[i][j]), [0, 1, 2, 3, 4, 5]);
+        // the numbering of either side does not matter
+        let (pa, pb) = ([3, 0, 5, 2, 4, 1], [4, 1, 0, 5, 3, 2]);
+        let (ga, gb) = (pa.map(|k| fa[k]), pb.map(|k| fb[k]));
+        let perm = match_branches(&ga, &gb, |i, j| o[pa[i]][pb[j]]);
+        for (i, j) in perm.iter().enumerate() {
+            assert_eq!(pa[i], pb[*j]);
+        }
+        // overlaps of numerical noise do not join the groups
+        let perm = match_branches(&fa, &fb, |i, j| o[i][j] + 9e-5);
+        assert_eq!(perm, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn crossing_modes_of_different_symmetry_are_not_swapped() {
+        // LO of one symmetry moves from 2 to 9, above the unchanged mode at 5
+        let perm = match_branches(&[2.0, 5.0], &[5.0, 9.0], |i, j| if i != j { 1.0 } else { 0.0 });
+        assert_eq!(perm, [1, 0]);
+    }
+
+    #[test]
+    fn numbering_stays_one_to_one_when_groups_do_not_fit() {
+        let (fa, fb, o) = split();
+        let cases: [&dyn Fn(usize, usize) -> f64; 4] = [
+            &|_, _| 0.0,                                          // no mode is linked to any other
+            &|i, j| if i == 0 && j < 4 { 0.2 } else { 0.0 },      // one mode linked to four
+            &|i, j| if j == 5 { 0.1 } else { o[i][j] * 1e-5 },    // all linked to one
+            &|_, _| f64::NAN,
+        ];
+        for f in cases {
+            let mut perm = match_branches(&fa, &fb, f);
+            perm.sort();
+            assert_eq!(perm, [0, 1, 2, 3, 4, 5]);
+        }
+        // the unchanged mode stays connected although its group does not fit
+        let perm = match_branches(&[1.0, 2.0, 3.0], &[1.0, 2.5, 3.0], |i, j| if i == 2 && j > 0 { 0.5 } else { 0.0 });
+        assert_eq!(perm[2], 2);
+    }
+
+    #[test]
+    fn equal_frequencies_are_matched_by_overlap() {
+        let perm = match_branches(&[1.0, 1.0, 2.0], &[1.0004, 1.0, 2.0], |i, j| [[0.1, 0.9, 0.0], [0.9, 0.1, 0.0], [0.0, 0.0, 1.0]][i][j]);
+        assert_eq!(perm, [1, 0, 2]);
+    }
+
     #[test]
     fn smooth_curves_stay_between_the_calculated_points() {
-        let d = super::parse_npz(include_bytes!("../assets/CsCuCl3_P6122_DFT_modes.npz")).unwrap();
-        let ax = super::path_axis(&d);
-        let m = super::slopes(&d, &ax);
+        let d = parse_npz(include_bytes!("../assets/CsCuCl3_P6122_DFT_modes.npz")).unwrap();
+        let ax = path_axis(&d);
+        let m = slopes(&d, &ax);
         for i in (1..d.nq).filter(|i| !ax.piece_start[*i] && ax.x[*i] - ax.x[*i - 1] > 1e-9) {
             for b in 0..d.nb {
                 let (k, l, h) = ((i - 1) * d.nb + b, i * d.nb + b, ax.x[i] - ax.x[i - 1]);
