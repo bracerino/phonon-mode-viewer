@@ -4,7 +4,7 @@ use crate::data::{self, Dataset, PathAxis};
 use crate::dispersion::{self, Curves, Event, Look, Plot, Unit};
 use crate::elements;
 use crate::octahedra::{self, Limits, Octahedron};
-use crate::symmetry::{self, GammaModes};
+use crate::symmetry::{self, GammaModes, Optical, Splitting};
 use crate::physics::{self, Mix, Pattern, TrajColor};
 use crate::scene::{Camera, Renderer, Scene, Solid, Traj, Vertex, View};
 use crate::theme::{self, icon, left_label, palette, primary, section, slider, switch, toggle, track, Palette};
@@ -151,7 +151,9 @@ struct Loaded {
     bonds: Vec<[usize; 2]>,
     octa_limits: Limits,
     /// Symmetry of the Γ modes, calculated when the tab is opened.
-    gamma: Option<Result<GammaModes, String>>,
+    gamma: Option<Result<(Vec<GammaModes>, Splitting), String>>,
+    /// The Γ point of the path shown in the tab.
+    gamma_at: usize,
 }
 
 impl Loaded {
@@ -396,6 +398,7 @@ impl App {
             bonds: vec![],
             octa_limits: Limits::default(),
             gamma: None,
+            gamma_at: 0,
             d,
         });
         if let Some(l) = &mut self.data {
@@ -931,19 +934,20 @@ impl App {
         ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
             ui.set_min_height(height);
             let at_gamma = symmetry::is_gamma(&l.d, l.sel.0);
-            let Some(iq) = at_gamma.then_some(l.sel.0).or(symmetry::gamma(&l.d)) else {
+            if symmetry::gamma(&l.d).is_none() {
                 ui.label(RichText::new("This file has no Γ point (q = 0), so there is nothing to show here.").color(p.muted));
                 return;
-            };
-            // Γ can occur several times on the path; near it the LO modes depend on the direction
-            if at_gamma && matches!(&l.gamma, Some(Ok(g)) if g.iq != iq) {
-                l.gamma = None;
             }
             let tolerance = &mut self.gamma_tolerance;
-            let found = l.gamma.get_or_insert_with(|| symmetry::analyse(&l.d, iq, *tolerance));
+            let found = l.gamma.get_or_insert_with(|| symmetry::analyse_all(&l.d, *tolerance));
+            // Γ can occur several times on the path; the LO modes depend on the direction
+            if let (true, Ok((all, _))) = (at_gamma, &found) {
+                l.gamma_at = all.iter().position(|g| g.iq == l.sel.0).unwrap_or(0);
+            }
             let mut changed = false;
             ui.horizontal(|ui| {
-                if let Ok(g) = &found {
+                if let Ok((all, _)) = &found {
+                    let g = &all[l.gamma_at.min(all.len() - 1)];
                     let mut job = egui::text::LayoutJob::default();
                     let mut index = false; // P 6_1 2 2: the 1 is an index
                     for c in g.space_group.chars().filter(|c| *c != ' ') {
@@ -969,7 +973,8 @@ impl App {
                 Err(e) => {
                     ui.label(RichText::new(e.as_str()).color(p.muted));
                 }
-                Ok(g) => {
+                Ok((all, split)) => {
+                    let g = &all[l.gamma_at.min(all.len() - 1)];
                     let sum = |ui: &mut Ui, name: &str, n: &[usize], tip: &str| {
                         let mut job = egui::text::LayoutJob::default();
                         job.append(&format!("{name} = "), 0.0, format(13.5, p.muted));
@@ -986,7 +991,35 @@ impl App {
                     let optical: Vec<usize> = g.total.iter().zip(&g.acoustic).map(|(a, b)| a.saturating_sub(*b)).collect();
                     sum(ui, "Γ optical", &optical, "Expected from the atomic positions");
                     sum(ui, "Γ acoustic", &g.acoustic, "The three translations of the crystal");
-                    go = self::gamma_table(ui, p, g, &mut self.gamma_filter, unit, at_gamma.then_some(l.sel.1)).map(|b| (g.iq, b));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let note = |ui: &mut Ui, t: &str, tip: &str| {
+                            ui.label(RichText::new(t).size(13.5).color(p.muted)).on_hover_text(tip);
+                        };
+                        match split {
+                            Splitting::Yes => {
+                                note(ui, "LO–TO splitting, q → 0 from", "The frequencies of the LO modes depend on the direction from which the path reaches Γ");
+                                let mut names: Vec<&str> = vec![];
+                                for (k, m) in all.iter().enumerate() {
+                                    if names.contains(&m.towards.as_str()) && k != l.gamma_at {
+                                        continue;
+                                    }
+                                    names.push(&m.towards);
+                                    let name = if m.towards.is_empty() { format!("#{}", m.iq) } else { m.towards.clone() };
+                                    if toggle(ui, k == l.gamma_at, name, p.accent).on_hover_text(format!("Γ at q-point {}", m.iq)).clicked() {
+                                        l.gamma_at = k;
+                                        if at_gamma {
+                                            go = Some((m.iq, l.sel.1));
+                                        }
+                                    }
+                                }
+                            }
+                            Splitting::No => note(ui, "No LO–TO splitting in this file", "The frequencies at Γ do not depend on the direction of q. The splitting needs the Born charges\nand the dielectric constant in the calculation (BORN file of phonopy)"),
+                            Splitting::Unknown => note(ui, "LO–TO splitting: this path does not tell", "The path reaches Γ only from directions in which split and unsplit modes look the same"),
+                        }
+                    });
+                    let clicked = self::gamma_table(ui, p, g, &mut self.gamma_filter, unit, at_gamma.then_some(l.sel.1), *split == Splitting::Yes);
+                    go = clicked.map(|b| (g.iq, b)).or(go);
                 }
             }
             if changed {
@@ -1040,8 +1073,9 @@ impl App {
                 };
                 pill(ui, t, hex(c));
                 if deg > 1 {
-                    pill(ui, format!("{deg}-fold degenerate"), hex(0xc77700)).on_hover_text(format!(
-                        "The eigenvectors inside this set are not unique.\nThe average over the set does not depend on the choice:\nJ = {} ħ",
+                    let name = format!("{deg}-fold{}", if ui.available_width() > 150.0 { " degenerate" } else { "" });
+                    pill(ui, name, hex(0xc77700)).on_hover_text(format!(
+                        "{deg}-fold degenerate. The eigenvectors inside this set are not unique.\nThe average over the set does not depend on the choice:\nJ = {} ħ",
                         vector(jav)
                     ));
                 }
@@ -1768,11 +1802,12 @@ impl App {
             "gamma" => self.gamma_tab = true,
             "irreps" => {
                 let l = self.data.as_ref().unwrap();
-                let g = symmetry::analyse(&l.d, symmetry::gamma(&l.d).unwrap(), 1e-3).unwrap();
-                println!("group {} {} {}", g.number, g.space_group, g.point_group);
-                for s in &g.sets {
+                let t = Instant::now();
+                let (all, split) = symmetry::analyse_all(&l.d, 1e-3).unwrap();
+                println!("splitting {split:?} {:.0} ms", t.elapsed().as_secs_f32() * 1e3);
+                for (g, s) in all.iter().flat_map(|g| g.sets.iter().map(move |s| (g, s))) {
                     let n: Vec<String> = s.irreps.iter().map(|(i, k)| format!("{k}{}", g.irreps[*i].name)).collect();
-                    println!("set {:.5} {} {} {} {}", s.freq, s.branches.len(), if n.is_empty() { "?".into() } else { n.join("+") }, s.acoustic, s.folded);
+                    println!("set {:.5} {} {} {} {} {} {} {:?} {:?} {}", s.freq, s.branches.len(), if n.is_empty() { "?".into() } else { n.join("+") }, s.acoustic, s.folded, g.iq, g.towards, s.optical, s.to_freq, g.number);
                 }
             }
             "state" => {
@@ -1999,12 +2034,12 @@ fn irrep_name(job: &mut egui::text::LayoutJob, name: &str, size: f32, color: Col
 }
 
 /// Returns the branch that was clicked.
-fn gamma_table(ui: &mut Ui, p: Palette, g: &GammaModes, filter: &mut usize, unit: Unit, selected: Option<usize>) -> Option<usize> {
+fn gamma_table(ui: &mut Ui, p: Palette, g: &GammaModes, filter: &mut usize, unit: Unit, selected: Option<usize>, split: bool) -> Option<usize> {
     let kind = |s: &symmetry::ModeSet, f: usize| {
         let any = |t: &dyn Fn(&symmetry::Irrep) -> bool| !s.acoustic && s.irreps.iter().any(|(i, _)| t(&g.irreps[*i]));
         match f {
             0 => true,
-            1 => any(&|i| !i.ir.is_empty()),
+            1 => s.optical.is_some() || any(&|i| !i.ir.is_empty()), // mixed LO/TO modes have no irrep
             2 => any(&|i| !i.raman.is_empty()),
             3 => any(&|i| i.hyper_raman),
             _ => any(&|i| i.ir.is_empty() && i.raman.is_empty()),
@@ -2029,9 +2064,10 @@ fn gamma_table(ui: &mut Ui, p: Palette, g: &GammaModes, filter: &mut usize, unit
         }
     });
     let width = ui.available_width();
-    let x = [0.02, 0.24, 0.42, 0.58, 0.70].map(|f| f * width);
+    // the last one is the column LO/TO
+    let x = if split { [0.02, 0.19, 0.33, 0.64, 0.73, 0.45] } else { [0.02, 0.24, 0.42, 0.58, 0.70, 2.0] }.map(|f| f * width);
     let (head, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
-    for (x, t) in x.iter().zip([unit.label(), "Branch", "Irrep", "IR", "Raman"]) {
+    for (x, t) in x.iter().zip([unit.label(), "Branch", "Irrep", "IR", "Raman", if split { "LO / TO" } else { "" }]) {
         ui.painter().text(head.left_center() + vec2(*x, 0.0), Align2::LEFT_CENTER, t, FontId::proportional(12.5), p.muted);
     }
     let sets: Vec<&symmetry::ModeSet> = g.sets.iter().filter(|s| kind(s, *filter)).collect();
@@ -2064,6 +2100,7 @@ fn gamma_table(ui: &mut Ui, p: Palette, g: &GammaModes, filter: &mut usize, unit
                 job.append(if s.folded { "folded" } else { "?" }, 0.0, format(13.5, p.muted));
             }
             let galley = ui.fonts(|f| f.layout_job(job));
+            let after_irreps = (x[2] + galley.size().x + 10.0 - x[3]).max(0.0);
             ui.painter().galley(pos2(r.left() + x[2], r.center().y - galley.size().y / 2.0), galley, p.fg);
             let parts = |f: &dyn Fn(&symmetry::Irrep) -> &Vec<&'static str>| {
                 let mut out: Vec<&str> = vec![];
@@ -2072,8 +2109,23 @@ fn gamma_table(ui: &mut Ui, p: Palette, g: &GammaModes, filter: &mut usize, unit
                 }
                 out.join(" ")
             };
+            if let Some(o) = s.optical {
+                let name = match o {
+                    Optical::Lo => "LO",
+                    Optical::To => "TO",
+                    Optical::Both => "TO + LO",
+                    Optical::Mixed => "mixed",
+                };
+                let mut job = egui::text::LayoutJob::simple_singleline(name.into(), FontId::proportional(13.5), if o == Optical::Lo { p.accent } else { p.fg });
+                if let Some(f) = s.to_freq {
+                    job.append(&minus(format!("{:+.2}", (s.freq - f) * unit.factor())), 5.0, format(12.0, p.muted));
+                }
+                let galley = ui.fonts(|f| f.layout_job(job));
+                ui.painter().galley(pos2(r.left() + x[5], r.center().y - galley.size().y / 2.0), galley, p.fg);
+            }
             if s.acoustic {
-                text(3, "acoustic", p.muted);
+                let at = r.left_center() + vec2(x[3] + after_irreps, 0.0);
+                ui.painter().text(at, Align2::LEFT_CENTER, "acoustic", FontId::proportional(13.5), p.muted);
             } else if !s.irreps.is_empty() {
                 let (ir, raman) = (parts(&|i| &i.ir), parts(&|i| &i.raman));
                 if ir.is_empty() && raman.is_empty() {
@@ -2083,10 +2135,14 @@ fn gamma_table(ui: &mut Ui, p: Palette, g: &GammaModes, filter: &mut usize, unit
                     text(4, if raman.is_empty() { "–" } else { &raman }, p.fg);
                 }
             }
-            let tip = if s.folded {
+            let tip = if s.optical == Some(Optical::Mixed) {
+                "In this direction of q, symmetry does not separate LO from TO modes"
+            } else if s.optical.is_some() {
+                "LO: polarized along q, TO: across q. The number after LO is the distance to the TO mode\nof the same irrep, counted in the order of frequency. Click: show the mode"
+            } else if s.folded {
                 "The cell in the file is a multiple of the primitive cell.\nThis mode belongs to another q-point of the primitive cell"
             } else if s.irreps.is_empty() {
-                "These modes do not transform like whole irreps.\nTry another tolerance. With LO-TO splitting, modes near Γ follow the direction of q, not the full symmetry"
+                "These modes do not transform like whole irreps.\nTry another tolerance"
             } else {
                 "IR: directions of light polarization that excite the mode.\nRaman: components of the Raman tensor that may be non-zero.\nx, y, z are the Cartesian axes of the file. Click: show the mode"
             };

@@ -16,7 +16,7 @@ Click a phonon dispersion and watch the atoms move. A fast desktop program for W
 ## Features
 
 - **Phonon angular momentum**: dispersion coloured by |J|, Jx, Jy or Jz, and the value of **J** (in ħ) for the chosen mode
-- **Γ modes**: space group, irreducible representation of every mode, infrared, Raman and hyper-Raman activity
+- **Γ modes**: space group, irreducible representation of every mode, infrared, Raman and hyper-Raman activity, LO and TO modes
 - **Trajectories** coloured by element or by polarization: circular, elliptical, linear, and the sense of rotation
 - **Octahedra** found automatically, or with the centres and corners you choose
 - **Export**: pictures (PNG, SVG for the dispersion), video (MP4), animation (XYZ)

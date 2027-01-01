@@ -30,6 +30,25 @@ impl Irrep {
     }
 }
 
+/// Infrared active modes in a file with LO-TO splitting: polarized along the direction from which
+/// q goes to zero (LO), across it (TO), both in one unsplit set, or neither.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Optical {
+    Lo,
+    To,
+    Both,
+    Mixed,
+}
+
+/// Does the file contain LO-TO splitting?
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Splitting {
+    Yes,
+    No,
+    /// The path reaches Γ only from directions that do not tell.
+    Unknown,
+}
+
 /// A set of degenerate modes at Γ.
 #[derive(Debug)]
 pub struct ModeSet {
@@ -40,10 +59,17 @@ pub struct ModeSet {
     pub acoustic: bool,
     /// Belongs to another q-point of the primitive cell: the file has a multiple cell.
     pub folded: bool,
+    pub optical: Option<Optical>,
+    /// LO modes: frequency of the TO mode with the same irrep and rank, THz.
+    pub to_freq: Option<f64>,
 }
 
 pub struct GammaModes {
     pub iq: usize,
+    /// Name of the point the path goes to from here.
+    pub towards: String,
+    /// For every irrep: the share of the direction of q inside its polarizations, 0 ... 1.
+    along: Vec<f64>,
     pub number: i32,
     pub space_group: String,
     pub point_group: String,
@@ -61,6 +87,73 @@ pub fn gamma(d: &Dataset) -> Option<usize> {
 
 pub fn is_gamma(d: &Dataset, iq: usize) -> bool {
     d.q[3 * iq..][..3].iter().all(|q| (q - q.round()).abs() < 1e-6)
+}
+
+/// The Cartesian direction in which the path leaves (or reaches) the q-point, and the label there.
+fn approach(d: &Dataset, iq: usize) -> Option<(Vector3<f64>, String)> {
+    let mut start = 0;
+    for (n, label) in d.seg_n.iter().zip(&d.labels) {
+        if iq < start + n {
+            let (next, name) = if iq + 1 < start + n { (iq + 1, &label[1]) } else if iq > start { (iq - 1, &label[0]) } else { return None };
+            let dq = Vector3::from_fn(|k, _| d.q[3 * next + k] - d.q[3 * iq + k]);
+            let lattice = Matrix3::from_fn(|i, j| d.lattice[i][j]);
+            let v = lattice.try_inverse()? * dq; // rows of the lattice: q = B f with B = A^-1
+            return (v.norm() > 1e-9).then(|| (v.normalize(), name.clone()));
+        }
+        start += n;
+    }
+    None
+}
+
+/// The modes at every Γ point of the path. With LO-TO splitting they differ.
+pub fn analyse_all(d: &Dataset, tolerance: f64) -> Result<(Vec<GammaModes>, Splitting), String> {
+    let points: Vec<usize> = (0..d.nq).filter(|i| is_gamma(d, *i)).collect();
+    let sorted = |i: usize| {
+        let mut f = d.freqs[i * d.nb..][..d.nb].to_vec();
+        f.sort_by(f64::total_cmp);
+        f
+    };
+    let first = points.first().map(|i| sorted(*i)).unwrap_or_default();
+    let differ = points.iter().any(|i| sorted(*i).iter().zip(&first).any(|(a, b)| (a - b).abs() > physics::DEG_TOL));
+    let all = |split| points.iter().map(|i| analyse(d, *i, tolerance, split)).collect::<Result<Vec<_>, _>>();
+    let mut modes = all(true)?;
+    pair(&mut modes);
+    // a degenerate polar mode that is split at one Γ point (more than numerical errors do)
+    let inside = modes.iter().any(|g| g.sets.iter().any(|s| {
+        s.irreps.iter().any(|i| g.irreps[i.0].ir.len() > 1) && s.to_freq.is_some_and(|f| s.freq - f > 1.0 / 33.35641)
+    }));
+    if differ || inside {
+        return Ok((modes, Splitting::Yes));
+    }
+    let n = modes.first().map_or(0, |g| g.irreps.len());
+    let tells = (0..n).any(|i| {
+        let any = |f: &dyn Fn(f64) -> bool| modes.iter().any(|g| f(g.along[i]));
+        let polar = modes[0].irreps[i].ir.len();
+        any(&|x| x > 0.999) && (polar > 1 || any(&|x| (0.0..1e-4).contains(&x)))
+    });
+    Ok((all(false)?, if tells { Splitting::No } else { Splitting::Unknown }))
+}
+
+/// Find the TO frequency of every LO mode. The n-th LO mode of an irrep belongs to the n-th TO mode:
+/// every LO frequency lies between its TO frequency and the next one.
+fn pair(modes: &mut [GammaModes]) {
+    let list = |g: &GammaModes, irrep: usize, kind: Optical| -> Vec<(usize, f64)> {
+        let fits = |s: &&(usize, &ModeSet)| {
+            s.1.irreps.len() == 1 && s.1.irreps[0].0 == irrep && !s.1.acoustic && (s.1.optical == Some(kind) || s.1.optical == Some(Optical::Both))
+        };
+        g.sets.iter().enumerate().collect::<Vec<_>>().iter().filter(fits).map(|(k, s)| (*k, s.freq)).collect()
+    };
+    for m in 0..modes.len() {
+        for irrep in 0..modes[m].irreps.len() {
+            let lo = list(&modes[m], irrep, Optical::Lo);
+            let to = std::iter::once(m).chain(0..modes.len()).map(|k| list(&modes[k], irrep, Optical::To)).find(|t| t.len() == lo.len());
+            for ((k, _), (_, f)) in lo.iter().zip(to.iter().flatten()) {
+                if modes[m].sets[*k].optical == Some(Optical::Lo) {
+                    modes[m].sets[*k].to_freq = Some(*f);
+                }
+            }
+        }
+    }
 }
 
 fn int(m: &Matrix3<f64>) -> Int3 {
@@ -257,7 +350,8 @@ fn decompose(irreps: &[Irrep], chi: &[f64]) -> Option<Vec<usize>> {
 }
 
 /// Symmetry of all modes at the q-point `iq`, which must be Γ. `tolerance`: of the atomic positions, Å.
-pub fn analyse(d: &Dataset, iq: usize, tolerance: f64) -> Result<GammaModes, String> {
+/// `split`: tell LO from TO modes.
+pub fn analyse(d: &Dataset, iq: usize, tolerance: f64, split: bool) -> Result<GammaModes, String> {
     let names = d.elements();
     let numbers = d.symbols.iter().map(|s| names.iter().position(|n| n == s).unwrap_or(0) as i32 + 1).collect();
     let lattice = Matrix3::from_fn(|i, j| d.lattice[i][j]); // rows
@@ -343,16 +437,72 @@ pub fn analyse(d: &Dataset, iq: usize, tolerance: f64) -> Result<GammaModes, Str
         })
         .collect();
     let near = 1.0 / 33.35641;
+    let main_irrep = |g: &(Vec<usize>, Vec<f64>)| {
+        irreps.iter().position(|i| {
+            let norm: f64 = i.chi.iter().map(|c| c * c).sum();
+            let n = i.chi.iter().zip(&g.1).map(|(a, b)| a * b).sum::<f64>() / norm;
+            n * i.chi[one] > 0.9 * g.0.len() as f64
+        })
+    };
+    let (direction, towards) = approach(d, iq).map_or((None, String::new()), |a| (Some(a.0), a.1));
+    // the direction of q within the polarizations of an irrep, and whether symmetry fixes the partners
+    let order = std.len() as f64;
+    let polar: Vec<(f64, Vector3<f64>, bool)> = irreps
+        .iter()
+        .map(|i| {
+            let norm = i.chi.iter().map(|c| c * c).sum::<f64>() / order;
+            let m = i.chi.iter().zip(&cart).fold(Matrix3::zeros(), |m, (c, r)| m + r * (c * i.chi[one] / (order * norm)));
+            let u = m * direction.unwrap_or_else(Vector3::zeros);
+            let unique = norm < 1.5 && m.trace() < i.chi[one] + 0.5;
+            (u.norm_squared(), u.try_normalize(1e-6).unwrap_or_else(Vector3::zeros), unique)
+        })
+        .collect();
+    let optical = |g: &(Vec<usize>, Vec<f64>)| -> Option<Optical> {
+        if !split || direction.is_none() {
+            return None;
+        }
+        let n = g.0.len() as f64;
+        let Some(i) = main_irrep(g) else {
+            // q between the axes mixes modes of different irreps
+            let ir: f64 = irreps.iter().filter(|i| !i.ir.is_empty()).map(|i| {
+                let norm: f64 = i.chi.iter().map(|c| c * c).sum();
+                i.chi.iter().zip(&g.1).map(|(a, b)| a * b).sum::<f64>() / norm * i.chi[one]
+            }).sum();
+            return (ir > 0.9 * n && decompose(&irreps, &g.1).is_none()).then_some(Optical::Mixed);
+        };
+        if irreps[i].ir.is_empty() {
+            return None;
+        }
+        let (along, u, unique) = polar[i];
+        if along < 1e-4 {
+            return Some(Optical::To);
+        }
+        if !unique {
+            return Some(Optical::Mixed);
+        }
+        // the part of the modes that transforms like a vector along q
+        let part = g.1.iter().zip(&cart).map(|(c, r)| c * (u.transpose() * r * u)[(0, 0)]).sum::<f64>() * irreps[i].chi[one] / order;
+        Some(match part / n {
+            x if x < 0.1 => Optical::To,
+            x if along < 0.999 && x > 0.1 => Optical::Mixed,
+            x if x > 0.9 => Optical::Lo,
+            _ if decompose(&irreps, &g.1).is_some() => Optical::Both,
+            _ => Optical::Mixed,
+        })
+    };
+    // parts of a degenerate set that LO-TO splitting has separated are complete as they are
+    let separated = |g: &(Vec<usize>, Vec<f64>)| matches!(optical(g), Some(Optical::Lo | Optical::To));
     let whole = |chi: &[f64]| decompose(&irreps, chi).is_some();
     // different modes that only happen to have nearly the same frequency
     let mut i = 0;
     while i < groups.len() {
         let branches = &groups[i].0;
-        if branches.iter().any(|b| translation(*b) < 0.5) {
+        if main_irrep(&groups[i]).is_none() && branches.iter().any(|b| translation(*b) < 0.5) {
             let sum = |b: &[usize]| b.iter().fold(vec![0.0; std.len()], |a, b| add(&a, &character(*b)));
             let cut = (1..branches.len()).map(|k| (branches[..k].to_vec(), branches[k..].to_vec())).find(|(a, b)| {
                 let (x, y) = (sum(a), sum(b));
-                x[one] > 0.9 * a.len() as f64 && y[one] > 0.9 * b.len() as f64 && whole(&x) && whole(&y)
+                let fits = |b: &[usize], x: &[f64]| x[one] > 0.9 * b.len() as f64 && (whole(x) || separated(&(b.to_vec(), x.to_vec())));
+                fits(a, &x) && fits(b, &y)
             });
             if let Some((a, b)) = cut {
                 let (x, y) = (sum(&a), sum(&b));
@@ -363,16 +513,9 @@ pub fn analyse(d: &Dataset, iq: usize, tolerance: f64) -> Result<GammaModes, Str
         i += 1;
     }
     // parts of one degenerate set that small numerical errors have split
-    let main_irrep = |g: &(Vec<usize>, Vec<f64>)| {
-        irreps.iter().position(|i| {
-            let norm: f64 = i.chi.iter().map(|c| c * c).sum();
-            let n = i.chi.iter().zip(&g.1).map(|(a, b)| a * b).sum::<f64>() / norm;
-            n * i.chi[one] > 0.9 * g.0.len() as f64
-        })
-    };
     let mut i = 0;
     while i < groups.len() {
-        if !whole(&groups[i].1) {
+        if !whole(&groups[i].1) && !separated(&groups[i]) {
             if let Some(irrep) = main_irrep(&groups[i]) {
                 let last = |k: usize| freq(groups[k].0[groups[k].0.len() - 1]);
                 let partner = (i + 1..groups.len())
@@ -390,15 +533,22 @@ pub fn analyse(d: &Dataset, iq: usize, tolerance: f64) -> Result<GammaModes, Str
     }
     let sets = groups
         .into_iter()
-        .map(|(mut branches, chi)| {
+        .map(|g| {
+            let (kind, main) = (optical(&g), main_irrep(&g));
+            let part = separated(&g);
+            let (mut branches, chi) = g;
             let n = branches.len() as f64;
             let mean = branches.iter().map(|b| freq(*b)).sum::<f64>() / n;
             let acoustic = branches.iter().map(|b| translation(*b)).sum::<f64>() > 0.9 * n;
             branches.sort();
             let folded = chi[one] < 0.1 * n;
             let irreps = if folded { None } else { decompose(&irreps, &chi) };
-            let irreps = irreps.unwrap_or_default().into_iter().enumerate().filter(|x| x.1 > 0).collect();
-            ModeSet { branches, freq: mean, irreps, acoustic, folded }
+            let mut irreps: Vec<_> = irreps.unwrap_or_default().into_iter().enumerate().filter(|x| x.1 > 0).collect();
+            if let (true, true, Some(i)) = (irreps.is_empty() && !folded, part, main) {
+                irreps.push((i, 1));
+            }
+            let optical = if acoustic || folded { None } else { kind };
+            ModeSet { branches, freq: mean, irreps, acoustic, folded, optical, to_freq: None }
         })
         .collect();
 
@@ -410,7 +560,8 @@ pub fn analyse(d: &Dataset, iq: usize, tolerance: f64) -> Result<GammaModes, Str
     let total = decompose(&irreps, &chi).ok_or("The structure does not fit its symmetry; try another tolerance.")?;
     let acoustic = decompose(&irreps, &cart.iter().map(|r| r.trace()).collect::<Vec<_>>()).unwrap_or_default();
     let point_group = sym.arithmetic_crystal_class().geometric_crystal_class.to_string();
-    Ok(GammaModes { iq, number: sym.number, space_group: sym.hm_symbol.clone(), point_group, irreps, sets, total, acoustic })
+    let along = polar.iter().map(|p| if direction.is_some() { p.0 } else { -1.0 }).collect();
+    Ok(GammaModes { iq, towards, along, number: sym.number, space_group: sym.hm_symbol.clone(), point_group, irreps, sets, total, acoustic })
 }
 
 #[cfg(test)]
@@ -492,11 +643,46 @@ mod tests {
         }
     }
 
+    /// Two atoms in a cubic cell (zinc blende): T2 splits into TO (twice) and LO along q.
+    #[test]
+    fn lo_and_to_of_a_cubic_crystal() {
+        let mut d = example();
+        d.lattice = [[0.0, 2.7, 2.7], [2.7, 0.0, 2.7], [2.7, 2.7, 0.0]];
+        d.symbols = vec!["Zn".into(), "S".into()];
+        d.frac = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.25];
+        d.masses = vec![1.0, 1.0];
+        (d.nat, d.nb, d.nq) = (2, 6, 2);
+        d.q = vec![0.0, 0.0, 0.0, 0.0, 0.1, 0.1]; // along x
+        d.dist = vec![0.0, 0.1];
+        (d.seg_n, d.labels) = (vec![2], vec![["Γ".into(), "X".into()]]);
+        d.eig = vec![0.0; 2 * 6 * 12];
+        for iq in 0..2 {
+            for b in 0..6 {
+                let c = [0, 1, 2, 1, 2, 0][b]; // the last mode moves along x
+                let at = (iq * 6 + b) * 12 + 2 * c;
+                d.eig[at] = 0.5f32.sqrt();
+                d.eig[at + 6] = if b < 3 { 0.5f32.sqrt() } else { -(0.5f32.sqrt()) };
+            }
+        }
+        for (lo, split) in [(12.0, Splitting::Yes), (10.0, Splitting::No)] {
+            d.freqs = [0.0, 0.0, 0.0, 10.0, 10.0, lo].repeat(2);
+            let (g, s) = analyse_all(&d, 1e-3).unwrap();
+            assert_eq!((s, g[0].number, g[0].towards.as_str()), (split, 216, "X"));
+            let sets: Vec<_> = g[0].sets.iter().map(|s| (s.branches.len(), s.optical, s.to_freq)).collect();
+            if split == Splitting::Yes {
+                assert_eq!(sets, [(3, None, None), (2, Some(Optical::To), None), (1, Some(Optical::Lo), Some(10.0))]);
+            } else {
+                assert_eq!(sets, [(3, None, None), (3, None, None)]);
+            }
+            assert!(g[0].sets.iter().all(|s| g[0].irreps[s.irreps[0].0].name == "T2"));
+        }
+    }
+
     #[test]
     fn example_modes() {
         let d = example();
         for iq in [0, 92, 93] {
-            let g = analyse(&d, iq, 1e-3).unwrap();
+            let g = analyse(&d, iq, 1e-3, false).unwrap();
             assert_eq!((g.number, g.point_group.as_str(), g.irreps.len()), (178, "622", 6));
             // the modes add up to the representation expected from the atomic positions
             let mut n = vec![0; 6];
