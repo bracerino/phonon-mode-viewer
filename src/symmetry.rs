@@ -349,6 +349,26 @@ fn decompose(irreps: &[Irrep], chi: &[f64]) -> Option<Vec<usize>> {
         .collect()
 }
 
+/// Space group and the Cartesian rotations of a crystal.
+pub fn rotations(lattice: &[[f64; 3]; 3], symbols: &[String], frac: &[f64], tolerance: f64) -> Result<(i32, Vec<Matrix3<f64>>), String> {
+    let number = |s: &String| symbols.iter().position(|n| n == s).unwrap_or(0) as i32 + 1;
+    let rows = Matrix3::from_fn(|i, j| lattice[i][j]);
+    let sites = frac.chunks_exact(3).map(|f| Vector3::new(f[0], f[1], f[2])).collect();
+    let cell = Cell::new(Lattice::new(rows), sites, symbols.iter().map(number).collect());
+    let sym = MoyoDataset::new(&cell, tolerance, AngleTolerance::Default, Setting::Standard, true)
+        .map_err(|e| format!("The symmetry could not be found ({e})."))?;
+    let basis = rows.transpose();
+    let inverse = basis.try_inverse().ok_or("The lattice vectors are not independent.")?;
+    let mut out: Vec<Matrix3<f64>> = vec![];
+    for op in sym.operations.iter() {
+        let r = basis * op.rotation.map(|x| x as f64) * inverse;
+        if out.iter().all(|o| (o - r).norm() > 1e-3) {
+            out.push(r);
+        }
+    }
+    Ok((sym.number, out))
+}
+
 /// Symmetry of all modes at the q-point `iq`, which must be Γ. `tolerance`: of the atomic positions, Å.
 /// `split`: tell LO from TO modes.
 pub fn analyse(d: &Dataset, iq: usize, tolerance: f64, split: bool) -> Result<GammaModes, String> {

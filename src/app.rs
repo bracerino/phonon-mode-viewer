@@ -4,11 +4,14 @@ use crate::data::{self, Dataset, PathAxis};
 use crate::dispersion::{self, Curves, Event, Look, Plot, Unit};
 use crate::elements;
 use crate::octahedra::{self, Limits, Octahedron};
+use crate::zone::{self, Wave, Zone};
+use crate::zone_window::{self, Action, ZoneView};
 use crate::symmetry::{self, GammaModes, Optical, Splitting};
 use crate::physics::{self, Mix, Pattern, TrajColor};
 use crate::scene::{Camera, Renderer, Scene, Solid, Traj, Vertex, View};
 use crate::theme::{self, icon, left_label, palette, primary, section, slider, switch, toggle, track, Palette};
 use crate::video::Recorder;
+use crate::weyl_tab::{self, Ask, WeylTab};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Id, Key, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 use egui_phosphor::regular as ph;
 use glam::{Vec2, Vec3};
@@ -20,7 +23,7 @@ use std::time::Instant;
 
 const EXAMPLE: &[u8] = include_bytes!("../assets/CsCuCl3_P6122_DFT_modes.npz");
 /// Shown beside the name; change the date with the version in Cargo.toml.
-const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " · 2027-01-01");
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " · 2027-01-02");
 const EXAMPLE_TITLE: &str = "CsCuCl₃, chiral P6₁22 (#178) – DFT PBE+U+D3";
 
 /// Remembered between sessions.
@@ -136,6 +139,9 @@ struct Loaded {
     d: Dataset,
     ax: PathAxis,
     slopes: Vec<f64>,
+    zone: Zone,
+    /// The chosen mode as a wave, calculated when the window needs it.
+    wave: Option<Wave>,
     j: Vec<[f64; 3]>,
     jav: Vec<[f64; 3]>,
     title: String,
@@ -207,6 +213,13 @@ struct Export {
     seamless: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Dispersion,
+    Gamma,
+    Weyl,
+}
+
 pub struct App {
     prefs: Prefs,
     set: Settings,
@@ -228,8 +241,11 @@ pub struct App {
     side_by_side: bool,
     help: bool,
     octa_open: bool,
-    /// The Γ modes are shown in place of the dispersion.
-    gamma_tab: bool,
+    zone: ZoneView,
+    tab: Tab,
+    weyl: WeylTab,
+    /// The opened file, while the tab shows a dispersion calculated from force constants.
+    original: Option<Loaded>,
     gamma_filter: usize,
     /// Tolerance of the symmetry search, Å.
     gamma_tolerance: f64,
@@ -276,8 +292,11 @@ impl App {
             side_by_side: false,
             help: false,
             octa_open: false,
+            zone: ZoneView::default(),
             pacer: Default::default(),
-            gamma_tab: false,
+            tab: Tab::Dispersion,
+            weyl: WeylTab::default(),
+            original: None,
             gamma_filter: 0,
             gamma_tolerance: 1e-3,
             save_now: false,
@@ -383,6 +402,8 @@ impl App {
         let ax = data::path_axis(&d);
         self.data = Some(Loaded {
             slopes: data::slopes(&d, &ax),
+            zone: Zone::new(&d.lattice),
+            wave: None,
             ax,
             jav: physics::average_degenerate(&d, &j),
             j,
@@ -405,16 +426,38 @@ impl App {
             l.usual_octahedra();
         }
         self.gamma_filter = 0;
+        (self.weyl, self.original) = (WeylTab::default(), None);
         self.plot.clear();
         self.select(sel.0 as i64, sel.1 as i64);
         self.view_along(None);
         self.cam = self.goal;
     }
 
+    /// Show a dispersion calculated from the force constants; the opened file is kept.
+    fn show_calculated(&mut self, d: Dataset, title: String, sel: (usize, usize)) {
+        let (weyl, cam) = (std::mem::take(&mut self.weyl), (self.cam, self.goal));
+        let reps = self.data.as_ref().map_or([1; 3], |l| l.reps);
+        let original = self.original.take().or(self.data.take());
+        self.use_data(d, title, reps, sel);
+        (self.weyl, self.original, (self.cam, self.goal)) = (weyl, original, cam);
+        self.weyl.stale = true;
+    }
+
+    fn show_original(&mut self) {
+        if let Some(l) = self.original.take() {
+            let sel = l.sel;
+            self.data = Some(l);
+            self.plot.clear();
+            self.weyl.stale = true;
+            self.select(sel.0 as i64, sel.1 as i64);
+        }
+    }
+
     fn select(&mut self, iq: i64, ib: i64) {
         let Some(l) = &mut self.data else { return };
         l.sel = (iq.clamp(0, l.d.nq as i64 - 1) as usize, ib.clamp(0, l.d.nb as i64 - 1) as usize);
         l.degenerate = physics::degenerate(&l.d, l.sel.0, l.sel.1);
+        l.wave = None;
         l.mixing = false;
         if let Some(b) = l.degenerate.iter().find(|b| **b != l.sel.1) {
             l.mix.b2 = *b;
@@ -621,7 +664,8 @@ impl App {
 
     fn save_plot(&mut self, path: &Path, look: Look, size: egui::Vec2) {
         let Some(l) = &self.data else { return };
-        let c = Curves { d: &l.d, ax: &l.ax, jav: &l.jav, slopes: &l.slopes };
+        let marks = if self.tab == Tab::Weyl { &self.weyl.marks[..] } else { &[] };
+        let c = Curves { d: &l.d, ax: &l.ax, jav: &l.jav, slopes: &l.slopes, marks, chosen: None };
         let svg = self.plot.svg(&c, look, (size.x.max(400.0), size.y.max(300.0)), self.export.mark.then_some(l.sel));
         let r = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
             std::fs::write(path, svg).map_err(|e| e.to_string())
@@ -729,6 +773,9 @@ impl App {
         if hit(Key::Space) {
             self.playing = !self.playing;
         }
+        if hit(Key::B) {
+            self.zone.open = !self.zone.open;
+        }
         if hit(Key::F) {
             self.side_by_side = !self.side_by_side;
         }
@@ -832,19 +879,21 @@ impl App {
 
     /// From right to left.
     fn plot_tools(&mut self, ui: &mut Ui, p: Palette) {
-        let narrow = ui.available_width() < 300.0;
-        if !self.gamma_tab {
-            self.save_menu(ui, p);
+        let narrow = ui.available_width() < 250.0;
+        self.save_menu(ui, p);
+        self.unit_box(ui);
+        let text = if narrow { ph::ARROWS_OUT.to_string() } else { format!("{} Reset zoom", ph::ARROWS_OUT) };
+        if ui.add_enabled(self.plot.zoomed(), egui::Button::new(text)).on_hover_text("Reset zoom. Double-click on the plot does the same").clicked() {
+            self.plot.reset_zoom();
         }
+    }
+
+    fn unit_box(&mut self, ui: &mut Ui) {
         egui::ComboBox::from_id_salt("unit").width(70.0).selected_text(self.prefs.unit.label()).show_ui(ui, |ui| {
             for u in Unit::ALL {
                 ui.selectable_value(&mut self.prefs.unit, u, u.label());
             }
         });
-        let text = if narrow { ph::ARROWS_OUT.to_string() } else { format!("{} Reset zoom", ph::ARROWS_OUT) };
-        if !self.gamma_tab && ui.add_enabled(self.plot.zoomed(), egui::Button::new(text)).on_hover_text("Reset zoom. Double-click on the plot does the same").clicked() {
-            self.plot.reset_zoom();
-        }
     }
 
     fn save_menu(&mut self, ui: &mut Ui, p: Palette) {
@@ -861,52 +910,98 @@ impl App {
         .on_hover_text("Save the plot as shown: colours, unit and zoom");
     }
 
+    /// The names of the tabs and the button of the Brillouin zone.
+    fn tabs(&mut self, ui: &mut Ui, p: Palette) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            for (tab, name, tip) in [
+                (Tab::Dispersion, "Dispersion", "Phonon dispersion along the path"),
+                (Tab::Gamma, "Γ modes", "Irreducible representations of the modes at Γ, IR and Raman activity"),
+                (Tab::Weyl, "Weyl points", "Points where two branches touch and that carry a topological charge"),
+            ] {
+                if toggle(ui, self.tab == tab, name, p.accent).on_hover_text(tip).clicked() {
+                    self.tab = tab;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let on = self.zone.open;
+                let text = RichText::new(format!("{} {}", ph::HEXAGON, if ui.available_width() < 142.0 { "Zone" } else { "Brillouin zone" })).family(theme::bold());
+                let (fill, fg) = if on { (p.accent, ui.visuals().selection.stroke.color) } else { (crate::colors::lerp(p.card, p.accent, 0.18), p.accent) };
+                let button = egui::Button::new(text.color(fg)).fill(fill).stroke(Stroke::new(1.5, p.accent));
+                let tip = "Where this q-point is in the Brillouin zone,\nand how the wave travels: wavelength, phase and group velocity (key B)";
+                if ui.add(button).on_hover_text(tip).clicked() {
+                    self.zone.open = !on;
+                }
+            });
+        });
+    }
+
+    fn colour_row(&mut self, ui: &mut Ui, p: Palette) {
+        ui.label(RichText::new("Colour").color(p.muted));
+        for m in ColorMode::ALL {
+            let tip = match m {
+                ColorMode::Branch => "Colour the curves by branch number",
+                ColorMode::Abs => "Colour by the phonon angular momentum |J| (0 = linear, 1 ħ = circular)",
+                ColorMode::J(_) => "Colour by this component of the angular momentum, with its sign",
+            };
+            let tint = if m == ColorMode::Branch { p.accent } else { m.tint() };
+            if toggle(ui, self.color == m, m.label(), tint).on_hover_text(tip).clicked() {
+                self.color = m;
+            }
+        }
+    }
+
     fn dispersion_panel(&mut self, ui: &mut Ui, p: Palette) {
+        const INFO: f32 = 104.0;
         let full = !self.side_by_side;
         if full {
+            self.tabs(ui, p);
+            if self.tab == Tab::Gamma {
+                self.gamma_panel(ui, p);
+                self.info(ui, p);
+                return;
+            }
+        }
+        let weyl = full && self.tab == Tab::Weyl;
+        let mut ask = None;
+        if full && !weyl {
+            // in one row if there is room
+            let wide = ui.available_width() > 560.0;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (on, name, tip) in [
-                    (false, "Dispersion", "Phonon dispersion along the path"),
-                    (true, "Γ modes", "Irreducible representations of the modes at Γ, IR and Raman activity"),
-                ] {
-                    if toggle(ui, self.gamma_tab == on, name, p.accent).on_hover_text(tip).clicked() {
-                        self.gamma_tab = on;
-                    }
+                ui.spacing_mut().item_spacing.x = 5.0;
+                self.colour_row(ui, p);
+                if wide {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.plot_tools(ui, p));
+                }
+            });
+            if !wide {
+                ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.plot_tools(ui, p)));
+            }
+        }
+        if weyl {
+            // the colours are chosen in the first tab
+            ui.horizontal(|ui| {
+                if self.weyl.open_button(ui) {
+                    ask = Some(Ask::Open);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.plot_tools(ui, p));
             });
-        }
-        if full && self.gamma_tab {
-            self.gamma_panel(ui, p);
-            self.info(ui, p);
-            return;
-        }
-        if full {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new("Colour").color(p.muted));
-                for m in ColorMode::ALL {
-                    let tip = match m {
-                        ColorMode::Branch => "Colour the curves by branch number",
-                        ColorMode::Abs => "Colour by the phonon angular momentum |J| (0 = linear, 1 ħ = circular)",
-                        ColorMode::J(_) => "Colour by this component of the angular momentum, with its sign",
-                    };
-                    let tint = if m == ColorMode::Branch { p.accent } else { m.tint() };
-                    if toggle(ui, self.color == m, m.label(), tint).on_hover_text(tip).clicked() {
-                        self.color = m;
-                    }
-                }
-            });
+            let (Some(l), other, unit) = (&self.data, self.original.is_some(), self.prefs.unit) else { return };
+            ask = self.weyl.controls(ui, l.d.nb, other, unit, p).or(ask);
         }
         if self.color != ColorMode::Branch {
             legend_bar(ui, self.color, p);
         }
         let look = self.look(p);
         let Some(l) = &self.data else { return };
-        let curves = Curves { d: &l.d, ax: &l.ax, jav: &l.jav, slopes: &l.slopes };
-        let info_height = if full { 104.0 } else { 0.0 };
-        let size = vec2(ui.available_width(), (ui.available_height() - info_height).max(120.0));
+        if self.weyl.stale {
+            self.weyl.find_marks(&l.d, &l.ax, &l.zone);
+        }
+        let marks = if self.tab == Tab::Weyl { &self.weyl.marks[..] } else { &[] };
+        let curves = Curves { d: &l.d, ax: &l.ax, jav: &l.jav, slopes: &l.slopes, marks, chosen: self.weyl.chosen };
+        let room = ui.available_height() - if full { INFO } else { 0.0 };
+        let list = if weyl { self.weyl.list_height(room) } else { 0.0 };
+        let size = vec2(ui.available_width(), (room - list).max(120.0));
         ui.ctx().data_mut(|d| d.insert_temp(Id::new("plot size"), size));
         let event = ui.allocate_ui(size, |ui| {
             let (ppp, texture, renderer) = (ui.ctx().pixels_per_point(), self.textures[1], &mut self.renderer);
@@ -917,11 +1012,66 @@ impl App {
                 texture
             })
         }).inner;
-        if let Some(Event::Select(iq, ib)) = event {
-            self.select(iq as i64, ib as i64);
+        match event {
+            Some(Event::Select(iq, ib)) => self.select(iq as i64, ib as i64),
+            Some(Event::Mark(i)) => {
+                // also the nearest mode of the lower branch
+                let m = &self.weyl.marks[i];
+                let far = |i: &usize| (l.ax.x[*i] - m.x).abs();
+                let iq = (0..l.d.nq).min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(0);
+                let off = |b: &usize| (l.d.freqs[iq * l.d.nb + b] - m.freq).abs();
+                let ib = (0..l.d.nb).min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or(0);
+                self.weyl.chosen = Some(m.point);
+                self.select(iq as i64, ib as i64);
+            }
+            None => {}
+        }
+        if list > 0.0 {
+            let unit = self.prefs.unit;
+            let size = vec2(ui.available_width(), list - ui.spacing().item_spacing.y);
+            ask = ui.allocate_ui(size, |ui| {
+                ui.set_min_height(size.y);
+                self.weyl.list(ui, unit, p)
+            }).inner.or(ask);
         }
         if full {
             self.info(ui, p);
+        }
+        if let Some(a) = ask {
+            self.answer(a, ui.ctx());
+        }
+    }
+
+    fn answer(&mut self, ask: Ask, ctx: &egui::Context) {
+        match ask {
+            Ask::Open => {
+                let f = rfd::FileDialog::new().set_title("Open force constants").add_filter("phonopy_params.yaml", &["yaml", "yml"]).pick_file();
+                if let (Some(f), Some(l)) = (f, self.original.as_ref().or(self.data.as_ref())) {
+                    self.weyl.load(&f, &l.d, ctx);
+                }
+            }
+            Ask::Recalculate => {
+                let (Some(s), Some(l)) = (&self.weyl.source, &self.data) else { return };
+                let (d, title, sel) = (s.fc.dispersion(&l.d), format!("{} – from force constants", s.name), l.sel);
+                self.show_calculated(d, title, sel);
+            }
+            Ask::Cut(i) => {
+                let (Some(s), Some(f)) = (&self.weyl.source, &self.weyl.found) else { return };
+                let w = &f.points[i];
+                let (q, band) = (w.images[0].0, w.band);
+                let (d, iq) = weyl_tab::cut(s, q);
+                let title = format!("{} – through W = ({:.3}, {:.3}, {:.3})", s.name, q[0], q[1], q[2]).replace("-", "−");
+                let y = weyl_tab::cut_range(&d, band, w.freq);
+                self.show_calculated(d, title, (iq, band));
+                self.plot.show_frequencies(y);
+            }
+            Ask::Back => self.show_original(),
+            Ask::SaveList => {
+                if let Some(f) = self.save_dialog("weyl_points", &[("Table (CSV)", "csv")]) {
+                    let r = std::fs::write(&f, self.weyl.csv()).map_err(|e| e.to_string());
+                    self.done(&f, r);
+                }
+            }
         }
     }
 
@@ -959,12 +1109,19 @@ impl App {
                     }
                     job.append(&format!(" (No. {})", g.number), 0.0, format(14.0, p.fg));
                     ui.label(job);
-                    ui.label(RichText::new(format!("point group {}", g.point_group)).color(p.muted));
+                    if ui.available_width() > 250.0 {
+                        ui.label(RichText::new(format!("point group {}", g.point_group)).color(p.muted));
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("unit").width(70.0).selected_text(unit.label()).show_ui(ui, |ui| {
+                        for u in Unit::ALL {
+                            ui.selectable_value(&mut self.prefs.unit, u, u.label());
+                        }
+                    });
                     let drag = egui::DragValue::new(tolerance).range(1e-5..=0.3).speed(2e-4).max_decimals(5).suffix(" Å").update_while_editing(false);
                     changed = ui.add(drag).on_hover_text("Tolerance of the atomic positions in the search for the symmetry.\nIncrease it if the space group found is too low").changed();
-                    if ui.available_width() > 70.0 {
+                    if ui.available_width() > 150.0 {
                         ui.label(RichText::new("tolerance").color(p.muted));
                     }
                 });
@@ -1700,8 +1857,67 @@ impl App {
         self.octa_open = open;
     }
 
+    /// Window: the Brillouin zone and the chosen mode as a wave.
+    fn zone_window(&mut self, ctx: &egui::Context, p: Palette) {
+        let (Some(l), true) = (&mut self.data, self.zone.open) else { return };
+        let screen = ctx.screen_rect();
+        let size = zone_window::window_size(screen);
+        let (mut open, mut action) = (true, None);
+        let dots = self.weyl.dots();
+        let forces = self.weyl.source.as_ref().map(|s| s.fc.clone());
+        let v = &mut self.zone;
+        let (sel, rot) = (l.sel, self.cam.rot);
+        // over the settings: the dispersion and the structure stay visible
+        let at = pos2(screen.right() - size.x - 50.0, 68.0);
+        egui::Window::new("Brillouin zone").order(egui::Order::Foreground).open(&mut open).resizable(true).collapsible(true).default_pos(at).default_size(size).min_size(vec2(size.x, 500.0))
+            .max_size(screen.size() - vec2(40.0, 110.0)) // egui remembers the size and the place, also after a restart
+            .show(ctx, |ui| {
+            let wave = l.wave.get_or_insert_with(|| {
+                let w = zone::wave(&l.d, &l.zone, sel.0, sel.1);
+                match &forces {
+                    Some(f) => w.with_forces(&l.d, f, sel.0, sel.1),
+                    None => w,
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Show").color(p.muted));
+                for (on, name, tip) in [
+                    (&mut v.points, "Points", "Names of the main points of the path"),
+                    (&mut v.reciprocal, "a* b* c*", "Directions of the reciprocal lattice vectors (solid).\nThe fractional coordinates of q count along them.\na* is perpendicular to b and c, b* to a and c, c* to a and b"),
+                    (&mut v.crystal, "a b c", "Directions of the lattice vectors of the crystal (dashed).\nc and c* point the same way if c is perpendicular to a and b"),
+                ] {
+                    if toggle(ui, *on, name, p.accent).on_hover_text(tip).clicked() {
+                        *on = !*on;
+                    }
+                }
+                if !dots.is_empty() && toggle(ui, v.weyl, "Weyl", p.accent).on_hover_text("Weyl points of the list, red: positive charge, blue: negative").clicked() {
+                    v.weyl = !v.weyl;
+                }
+            });
+            let size = vec2(ui.available_width(), (ui.available_height() - zone_window::BELOW).max(150.0));
+            action = zone_window::picture(ui, size, &l.d, &l.zone, wave, sel.0, rot, v, if v.weyl { &dots } else { &[] }, p);
+            ui.label(RichText::new("Turns with the crystal · drag: rotate · click the path: choose q").size(12.5).color(p.muted));
+            ui.add_space(3.0);
+            zone_window::values(ui, &l.d, wave, sel, p);
+            ui.add_space(3.0);
+            zone_window::sketch(ui, size.x, wave, v.time, p);
+            ui.add(egui::Label::new(RichText::new(zone_window::meaning(&l.d, wave, sel)).size(13.5)).wrap());
+        });
+        self.zone.open = open;
+        match action {
+            Some(Action::Select(iq)) => self.select(iq as i64, sel.1 as i64),
+            Some(Action::Rotate(d)) => {
+                self.goal.rotate(d);
+                self.cam.rot = self.goal.rot;
+                ctx.request_repaint();
+            }
+            None => {}
+        }
+    }
+
     fn overlays(&mut self, ctx: &egui::Context, p: Palette) {
         self.octahedra_window(ctx, p);
+        self.zone_window(ctx, p);
         let screen = ctx.screen_rect();
         let mut help = self.help;
         egui::Window::new("Mouse and keyboard").open(&mut help).resizable(false).collapsible(false).default_pos(screen.center() - vec2(250.0, 230.0)).show(ctx, |ui| {
@@ -1799,7 +2015,63 @@ impl App {
             "xyz" => self.save_xyz(w[1].as_ref()),
             "video" => self.start_video(w[1].clone().into(), 1.0),
             "octahedra" => self.set.octahedra = true,
-            "gamma" => self.gamma_tab = true,
+            "gamma" => self.tab = Tab::Gamma,
+            "patient" => self.script.patient = w[1] == "1",
+            "weyl" => self.tab = Tab::Weyl,
+            "force" => self.weyl.load(w[1].as_ref(), &self.data.as_ref().unwrap().d, ctx),
+            "recalculate" => self.answer(Ask::Recalculate, ctx),
+            "find" => self.weyl.search(w[1].parse().unwrap(), w[2].parse().unwrap(), w.len() > 3, ctx),
+            "choose" => self.weyl.chosen = Some(w[1].parse().unwrap()),
+            "cut" => self.answer(Ask::Cut(self.weyl.chosen.unwrap()), ctx),
+            "back" => self.show_original(),
+            "csv" => std::fs::write(&w[1], self.weyl.csv()).unwrap(),
+            "zone" => (self.zone.open, self.zone.crystal) = (true, w.len() > 1),
+            "fc" => {
+                let t = Instant::now();
+                let fc = crate::force::ForceConstants::load(w[1].as_ref()).unwrap();
+                println!("read {:.2} s", t.elapsed().as_secs_f32());
+                let d = &self.data.as_ref().unwrap().d;
+                let t = Instant::now();
+                let e = fc.dispersion(d);
+                println!("dispersion {:.2} s", t.elapsed().as_secs_f32());
+                for (i, f) in e.freqs.iter().enumerate() {
+                    println!("freq {} {} {f:.8}", i / e.nb, i % e.nb);
+                }
+                let z = Zone::new(&fc.lattice);
+                let (number, r) = symmetry::rotations(&fc.lattice, &fc.symbols, &fc.frac, 1e-3).unwrap();
+                println!("group {number}, {} rotations", r.len());
+                let t = Instant::now();
+                let n = |i: usize| w[i].parse::<usize>().unwrap();
+                let p = crate::weyl::Progress::default();
+                let found = crate::weyl::Search::new(&fc, &z, r, w[4].parse().unwrap()).run(n(2)..n(3), w.len() > 5, &p).unwrap();
+                println!("search {:.1} s, {} steps, {} points, nodal {:?}, missing {:?}", t.elapsed().as_secs_f32(), p.done.load(Ordering::Relaxed), found.points.len(), found.nodal, found.missing);
+                for x in &found.points {
+                    let q = z.lattice().map(|a| x.images[0].0.dot(a));
+                    println!("weyl {} {:.5} {} {} {} {:.6} {:.6} {:.6}", x.band, x.freq, x.charge, x.tilted, x.images.len(), q[0], q[1], q[2]);
+                }
+            }
+            "faces" => {
+                let z = &self.data.as_ref().unwrap().zone;
+                z.b.iter().for_each(|b| println!("b {} {} {}", b.x, b.y, b.z));
+                for (k, f) in z.faces.iter().enumerate() {
+                    f.iter().for_each(|v| println!("face {k} {} {} {}", v.x, v.y, v.z));
+                }
+            }
+            "waves" => {
+                let l = self.data.as_ref().unwrap();
+                for iq in (0..l.d.nq).step_by(w.get(1).map_or(1, |n| n.parse().unwrap())) {
+                    for ib in 0..l.d.nb {
+                        let mut v = zone::wave(&l.d, &l.zone, iq, ib);
+                        if let Some(s) = &self.weyl.source {
+                            v = v.with_forces(&l.d, &s.fc, iq, ib);
+                            let (f, g) = (v.flow.map_or((glam::DVec3::NAN, 0), |f| (f.v, f.modes)), v.group.map_or(glam::DVec3::NAN, |g| g.along));
+                            println!("flow {iq} {ib} {:.6} {:.6} {:.6} {} {:.6} {:.6} {:.6}", f.0.x, f.0.y, f.0.z, f.1, g.x, g.y, g.z);
+                        }
+                        let g = v.group.map_or((f64::NAN, false), |g| (g.speed, g.sure));
+                        println!("wave {iq} {ib} {:.6} {:.5} {} {:.5}", l.d.freqs[iq * l.d.nb + ib], g.0, g.1, v.phase.unwrap_or(f64::NAN));
+                    }
+                }
+            }
             "joins" => {
                 let Some(l) = &self.data else { return };
                 let (d, mut a) = (&l.d, 0);
@@ -1870,13 +2142,19 @@ impl eframe::App for App {
         ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
         let p = palette(dark);
         #[cfg(feature = "selftest")]
-        if let Some(w) = self.script.step(ctx) {
+        if let Some(w) = if self.script.patient && self.weyl.busy() { None } else { self.script.step(ctx) } {
             self.command(&w, ctx, p);
         }
         if let Some(f) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
             self.open(f, ctx);
         }
         self.poll_loading();
+        let forces = |w: &WeylTab| w.source.as_ref().map(|s| std::sync::Arc::as_ptr(&s.fc));
+        let before = forces(&self.weyl);
+        self.weyl.poll(ctx);
+        if let (true, Some(l)) = (forces(&self.weyl) != before, &mut self.data) {
+            l.wave = None; // the force constants know the whole group velocity
+        }
         self.keys(ctx);
 
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
@@ -1885,6 +2163,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         } else if self.playing && self.data.is_some() {
             self.phase = (self.phase + dt as f64 * self.set.speed as f64 * OMEGA).rem_euclid(std::f64::consts::TAU);
+            self.zone.time += dt as f64 * self.set.speed as f64;
             // nobody sees a minimized window; restoring it starts the drawing again
             if ctx.input(|i| i.viewport().minimized) != Some(true) {
                 ctx.request_repaint();
@@ -1958,7 +2237,7 @@ impl eframe::App for App {
 
 /// Phase per second at speed 1.
 const OMEGA: f64 = std::f64::consts::TAU / 1.6;
-const AXES: [u32; 3] = [0xe5484d, 0x2fa866, 0x3b82f6];
+pub const AXES: [u32; 3] = [0xe5484d, 0x2fa866, 0x3b82f6];
 
 type HelpRows = &'static [(&'static str, &'static str)];
 const HELP: &[(&str, HelpRows)] = &[
@@ -1983,7 +2262,7 @@ const HELP: &[(&str, HelpRows)] = &[
             ("1  2  3  0", "view along a, b, c, oblique"),
         ],
     ),
-    ("PROGRAM", &[("Space", "play / pause"), ("F", "dispersion and structure only"), ("Ctrl+O", "open a file")]),
+    ("PROGRAM", &[("Space", "play / pause"), ("B", "Brillouin zone"), ("F", "dispersion and structure only"), ("Ctrl+O", "open a file")]),
 ];
 
 fn to_vec(v: [f64; 3]) -> Vec3 {

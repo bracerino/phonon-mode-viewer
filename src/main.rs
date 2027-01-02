@@ -6,6 +6,7 @@ mod colors;
 mod data;
 mod dispersion;
 mod elements;
+mod force;
 mod octahedra;
 mod physics;
 mod scene;
@@ -14,8 +15,12 @@ mod selftest;
 mod symmetry;
 mod theme;
 mod video;
+mod weyl;
+mod weyl_tab;
 #[cfg(target_os = "linux")]
 mod wsl;
+mod zone;
+mod zone_window;
 
 use eframe::egui;
 

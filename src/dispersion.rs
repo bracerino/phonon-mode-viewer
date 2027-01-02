@@ -37,11 +37,26 @@ pub struct Look {
     pub accent: Color32,
 }
 
+/// A Weyl point on the path.
+pub struct Mark {
+    pub x: f64,
+    /// THz
+    pub freq: f64,
+    pub charge: i32,
+    /// Its number in the list.
+    pub point: usize,
+    /// The lower of the two branches.
+    pub band: usize,
+}
+
 pub struct Curves<'a> {
     pub d: &'a Dataset,
     pub ax: &'a PathAxis,
     pub jav: &'a [[f64; 3]],
     pub slopes: &'a [f64],
+    pub marks: &'a [Mark],
+    /// The chosen Weyl point.
+    pub chosen: Option<usize>,
 }
 
 impl Curves<'_> {
@@ -68,6 +83,7 @@ pub struct Plot {
     goal: Option<Range>, // None = everything
     cur: Option<Range>,  // follows the goal smoothly
     drag: Option<Pos2>,
+    wanted: Option<[f64; 2]>,
     image: Option<(Key, egui::TextureId)>,
 }
 
@@ -81,6 +97,8 @@ struct Key {
 
 pub enum Event {
     Select(usize, usize),
+    /// The index of a mark.
+    Mark(usize),
 }
 
 fn full(c: &Curves) -> Range {
@@ -117,6 +135,10 @@ impl Plot {
     pub fn reset_zoom(&mut self) {
         self.goal = None;
     }
+    /// Zoom to these frequencies, THz.
+    pub fn show_frequencies(&mut self, y: [f64; 2]) {
+        self.wanted = Some(y);
+    }
     /// New data: forget the zoom without an animation.
     pub fn clear(&mut self) {
         *self = Self::default();
@@ -129,6 +151,9 @@ impl Plot {
             return None;
         }
         let everything = full(c);
+        if let Some(y) = self.wanted.take() {
+            self.set(Range { x: everything.x, y }, everything);
+        }
         let goal = self.goal.unwrap_or(everything);
         let v = self.follow(ui, goal);
         let map = Map { r, v };
@@ -136,7 +161,13 @@ impl Plot {
 
         // ---- input
         let hover = resp.hover_pos().filter(|_| self.drag.is_none());
-        let picked = hover.and_then(|p| pick(c, &map, p));
+        let spot = |m: &Mark| pos2(map.x(m.x), map.y(m.freq));
+        let marked = |p: Pos2| {
+            let far = |i: &usize| spot(&c.marks[*i]).distance(p);
+            (0..c.marks.len()).filter(|i| far(i) < 9.0).min_by(|a, b| far(a).total_cmp(&far(b)))
+        };
+        let over = hover.and_then(marked);
+        let picked = hover.filter(|_| over.is_none()).and_then(|p| pick(c, &map, p));
         if resp.drag_started_by(egui::PointerButton::Primary) {
             self.drag = ui.input(|i| i.pointer.press_origin());
         }
@@ -162,7 +193,9 @@ impl Plot {
         if resp.double_clicked() {
             self.goal = None;
         } else if resp.clicked() {
-            if let Some((iq, ib)) = now.and_then(|p| pick(c, &map, p)) {
+            if let Some(i) = now.and_then(marked) {
+                event = Some(Event::Mark(i));
+            } else if let Some((iq, ib)) = now.and_then(|p| pick(c, &map, p)) {
                 event = Some(Event::Select(iq, ib));
             }
         }
@@ -249,6 +282,17 @@ impl Plot {
         if let Some(h) = picked {
             inner.circle(at(h), 4.5, look.bg, Stroke::new(2.0, look.fg));
         }
+        for (i, m) in c.marks.iter().enumerate() {
+            let (s, color) = (spot(m), crate::weyl_tab::sign_color(m.charge));
+            let big = c.chosen == Some(m.point) || over == Some(i);
+            let size = if big { 8.0 } else { 6.0 };
+            inner.circle(s, size, color, Stroke::new(if big { 2.0 } else { 1.2 }, if big { look.fg } else { look.bg }));
+            let (w, pen) = (0.5 * size, Stroke::new(1.6, Color32::WHITE));
+            inner.hline(s.x - w..=s.x + w, s.y, pen);
+            if m.charge > 0 {
+                inner.vline(s.x, s.y - w..=s.y + w, pen);
+            }
+        }
         let s = at(sel);
         inner.extend(Shape::dashed_line(&[pos2(s.x, r.top()), pos2(s.x, r.bottom())], Stroke::new(1.3, crate::PINK.gamma_multiply(0.8)), 5.0, 4.0));
         // not cut off at the frame, but hidden when it lies outside the zoomed region
@@ -268,7 +312,12 @@ impl Plot {
         if let Some(b) = zoom_box {
             inner.rect(b, 3.0, look.accent.gamma_multiply(0.14), Stroke::new(1.5, look.accent), StrokeKind::Middle);
         }
-        if let Some((iq, ib)) = picked {
+        if let Some(m) = over.map(|i| &c.marks[i]) {
+            resp.on_hover_ui_at_pointer(|ui| {
+                ui.strong(format!("Weyl point, charge {}", crate::weyl_tab::signed(m.charge)));
+                ui.label(format!("{:.2} {} · branches {} and {}", m.freq * u, look.unit.label(), m.band + 1, m.band + 2));
+            });
+        } else if let Some((iq, ib)) = picked {
             let m = iq * c.d.nb + ib;
             let j = c.jav[m];
             resp.on_hover_ui_at_pointer(|ui| {
@@ -406,10 +455,16 @@ impl Plot {
             let (x, y) = (map.x(c.ax.x[iq]), map.y(c.d.freqs[iq * nb + ib]));
             let _ = write!(s, r#"<circle cx="{x:.2}" cy="{y:.2}" r="7" stroke="{}" stroke-width="2.8"/>"#, col(crate::PINK));
         }
-        let _ = write!(
-            s,
-            "</g>"
-        );
+        for m in c.marks {
+            let (x, y) = (map.x(m.x), map.y(m.freq));
+            let bar = if m.charge > 0 { format!("M{x:.2} {:.2}v7", y - 3.5) } else { String::new() };
+            let _ = write!(
+                s,
+                r##"<circle cx="{x:.2}" cy="{y:.2}" r="6.5" fill="{}" stroke="{}" stroke-width="1.2"/><path d="M{:.2} {y:.2}h7{bar}" stroke="#ffffff" stroke-width="1.7"/>"##,
+                col(crate::weyl_tab::sign_color(m.charge)), col(look.bg), x - 3.5
+            );
+        }
+        s.push_str("</g>");
         for b in &boxes {
             let _ = write!(
                 s,
@@ -611,7 +666,7 @@ mod tests {
         d.freqs = vec![1.0, 2.0, 1.1, 2.1, 1.2, 2.2, 1.2, 4.0, 1.1, 4.1, 1.0, 4.2];
         let x = vec![0.0, 0.5, 1.0, 1.0, 1.5, 2.0];
         let ax = PathAxis { x, ticks: vec![], piece_start: vec![true, false, false, false, false, false], xmax: 2.0 };
-        let c = Curves { d: &d, ax: &ax, jav: &[[0.0; 3]; 12], slopes: &[0.0; 12] };
+        let c = Curves { d: &d, ax: &ax, jav: &[[0.0; 3]; 12], slopes: &[0.0; 12], marks: &[], chosen: None };
         let map = Map { r: Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 100.0)), v: Range { x: [0.0, 2.0], y: [0.0, 5.0] } };
         for (b, pieces) in [(0, 1), (1, 2)] {
             let mut n = 0;

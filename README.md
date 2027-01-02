@@ -17,6 +17,8 @@ Click a phonon dispersion and watch the atoms move. A fast desktop program for W
 
 - **Phonon angular momentum**: dispersion coloured by |J|, Jx, Jy or Jz, and the value of **J** (in ħ) for the chosen mode
 - **Γ modes**: space group, irreducible representation of every mode, infrared, Raman and hyper-Raman activity, LO and TO modes
+- **Brillouin zone** window: the path, the chosen q-point, the lattice directions, and how the wave travels: wavelength, phase and group velocity (with the force constants, in all directions)
+- **Weyl points**: searches the whole Brillouin zone for touching points of the branches, with their topological charge and type; marks them in the dispersion and in the zone (needs the force constants, `phonopy_params.yaml`)
 - **Trajectories** coloured by element or by polarization: circular, elliptical, linear, and the sense of rotation
 - **Octahedra** found automatically, or with the centres and corners you choose
 - **Export**: pictures (PNG, SVG for the dispersion), video (MP4), animation (XYZ)
@@ -52,7 +54,7 @@ Use *Open file* or drop the file on the window.
 |---|---|
 | Dispersion | click: choose a mode · drag: zoom into a box · wheel: zoom · double-click: show all |
 | Structure | drag: rotate · right-drag: move · wheel: zoom · double-click: fit |
-| Keys | ← → q-point · ↑ ↓ branch · 1 2 3 0 view direction · Space play / pause · F side by side |
+| Keys | ← → q-point · ↑ ↓ branch · 1 2 3 0 view direction · B Brillouin zone · Space play / pause · F side by side |
 
 ## Acknowledgements
 

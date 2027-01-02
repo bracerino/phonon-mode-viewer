@@ -438,7 +438,7 @@ pub fn parse_npz(bytes: &[u8]) -> Result<Dataset, String> {
 }
 
 /// All numbers of a line such as `- [ 0.1, -0.2 ]` or `  distance:  0.5`.
-fn nums(s: &str) -> impl Iterator<Item = f64> + '_ {
+pub fn nums(s: &str) -> impl Iterator<Item = f64> + '_ {
     s.split(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c))).filter_map(|t| t.parse().ok())
 }
 

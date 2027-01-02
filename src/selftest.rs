@@ -4,6 +4,8 @@ use eframe::egui::{self, pos2, Event, Key, Modifiers, PointerButton, Pos2};
 use std::collections::VecDeque;
 
 pub struct Script {
+    /// Wait while a calculation is running.
+    pub patient: bool,
     todo: VecDeque<String>,
     wait: u32,
     now: VecDeque<Vec<Event>>, // events of the coming frames
@@ -19,6 +21,7 @@ impl Script {
         let s = std::env::var("PMV_SCRIPT").unwrap_or_default();
         Self {
             todo: s.split(';').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
+            patient: false,
             wait: 5,
             now: Default::default(),
             mods: Modifiers::NONE,

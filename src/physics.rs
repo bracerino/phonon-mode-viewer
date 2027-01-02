@@ -30,6 +30,16 @@ fn row(d: &Dataset, iq: usize, ib: usize) -> &[f32] {
     &d.eig[(iq * d.nb + ib) * n..][..n]
 }
 
+/// |<e_a|e_b>|² of two modes (q-point, branch).
+pub fn overlap(d: &Dataset, a: (usize, usize), b: (usize, usize)) -> f64 {
+    let (mut re, mut im) = (0f64, 0f64);
+    for (x, y) in row(d, a.0, a.1).chunks_exact(2).zip(row(d, b.0, b.1).chunks_exact(2)) {
+        re += (x[0] * y[0] + x[1] * y[1]) as f64;
+        im += (x[0] * y[1] - x[1] * y[0]) as f64;
+    }
+    re * re + im * im
+}
+
 pub fn angular_momentum(d: &Dataset) -> Vec<[f64; 3]> {
     d.eig.chunks_exact(d.nat * 6).map(eig_j).collect()
 }
